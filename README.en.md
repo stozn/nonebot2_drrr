@@ -1,53 +1,37 @@
 # NoneBot Adapter Drrr
 
-[简体中文](README.md) · **English** · [API and event reference](API_COVERAGE.md) · [Example settings](.env.example)
+[简体中文](README.md) · **English** · [Download v0.3.0](https://github.com/stozn/nonebot2_drrr/releases/tag/v0.3.0) · [API and event reference](API_COVERAGE.md) · [Example settings](.env.example)
 
 Connect a [Drrr.com](https://drrr.com/) room to [NoneBot2](https://nonebot.dev/docs/advanced/adapter). Handle public messages and DMs with `on_command` and room updates with `on_notice`. Each account has its own connection, member list and rate limits.
 
-```python
-await bot.send(event, "Got it")  # A reply to a DM stays private
-```
-
-The adapter handles login, room membership, event conversion and API calls. Your NoneBot app supplies the commands, permissions and application logic. The adapter sends no welcome or idle messages by default.
+The adapter handles login, room membership, messaging and room state. Your plugins define commands and permissions. The adapter sends no welcome or idle messages by default.
 
 ## Quick start
 
 ### 1. Install
 
-Use Python 3.11 or later with NoneBot 2.6 or later in the 2.x series. Install the adapter and client drivers from the repository root.
+Run this command in the Python environment that runs your bot. It requires **Python 3.11+** and installs NoneBot 2.6 or later in the 2.x series along with the aiohttp client driver dependency.
 
 ```sh
-python -m pip install ".[client]"
+python -m pip install "nonebot-adapter-drrr[client] @ https://github.com/stozn/nonebot2_drrr/releases/download/v0.3.0/nonebot_adapter_drrr-0.3.0-py3-none-any.whl"
 ```
 
-If your app already has both HTTP and WebSocket client drivers, run `python -m pip install .`. The core dependencies are `nonebot2` and `pydantic`. The `client` extra installs `aiohttp` for the official `~aiohttp` driver. No separate Socket.IO service or parent project is required.
-
-**Upgrading from 0.2.x** requires client drivers for apps that previously used only `~fastapi`. After installing `.[client]`, choose one configuration for your app's `.env`. Update any explicit `nonebot.init(driver=...)` argument as well, or omit that argument to use `.env`.
-
-| Use case | Driver setting |
-| --- | --- |
-| Client only | `DRIVER=~aiohttp` |
-| Existing FastAPI service | `DRIVER=~fastapi+~aiohttp` |
-| `nonebot2[httpx,websockets]` already installed | `DRIVER=~httpx+~websockets` or `DRIVER=~fastapi+~httpx+~websockets` |
-
-Registration checks for `HTTPClientMixin` and `WebSocketClientMixin`. The adapter passes a NoneBot `Request` through `Adapter.request()` to `driver.request()`. Login and room entry need the original redirect status and headers, which requires NoneBot 2.6's `auto_redirects=False`. The driver opens sockets via `Adapter.websocket()`. The adapter manages account isolation and Socket.IO framing. See the [driver guide](https://nonebot.dev/docs/advanced/driver) and [adapter guide](https://nonebot.dev/docs/developer/adapter-writing).
-
-SOCKS proxies may also require `python -m pip install "httpx[socks]" "python-socks[asyncio]"`. On Windows, if you see `aiodns needs a SelectorEventLoop`, try the third option. If HTTPX reports `InvalidURL`, check the IPv6 address format in `NO_PROXY` or use the default `~aiohttp` driver.
+To install from a local checkout, run `python -m pip install ".[client]"` in the repository root.
 
 ### 2. Configure an account
 
-Add these settings to `.env` in **the working directory of your application**. Replace the nickname and room ID. Alternatively, set the `DRRR_BOTS` environment variable to the JSON array.
+Create `.env` in the directory where you start the app. Replace `MyBot` and `YOUR_ROOM_ID` with the bot’s nickname and target room ID.
 
 ```dotenv
 DRIVER=~aiohttp
 DRRR_BOTS='[{"name":"MyBot","room_id":"YOUR_ROOM_ID","tripcode":""}]'
 ```
 
-`room_id` accepts an ID or a full `https://drrr.com/room/?id=…` URL. To connect another account, add an object to the array. Account names must be unique regardless of case. Keep `.env` and `cookies/` private.
+`room_id` also accepts a full `https://drrr.com/room/?id=…` URL. For a FastAPI app, set the first line to `DRIVER=~fastapi+~aiohttp`. If you pass a driver to `nonebot.init(driver=...)`, set it there instead. Keep `.env` and `cookies/` out of version control.
 
 ### 3. Register and start
 
-Save this as `app.py` in your application directory. For an existing project, register the adapter after initialization and put handlers in your own plugin.
+Save this as `app.py` next to `.env`. For an existing project, register the adapter after initialization and put handlers in your own plugin.
 
 ```python
 import nonebot
@@ -137,7 +121,13 @@ flowchart TB
 - **Dispatch.** The adapter updates room state in order and schedules plugin handlers independently. A handler can wait for a later message without blocking other events.
 - **Send.** Text is split into chunks of up to 140 characters. The recipient stays on every private part and the URL goes on the last part. Calls wait for an HTTP response. An ambiguous network failure does not trigger an automatic resend.
 
-## Settings and migration
+## Account settings
+
+`DRRR_BOTS` is a JSON array. Each object connects one account to one room. Account names must be unique regardless of case. You can also set the array as an environment variable of the same name.
+
+```dotenv
+DRRR_BOTS='[{"name":"BotA","room_id":"ROOM_A"},{"name":"BotB","room_id":"ROOM_B"}]'
+```
 
 | Field in `DRRR_BOTS` | Default | Meaning |
 | --- | --- | --- |
@@ -152,7 +142,17 @@ flowchart TB
 | `keepalive_interval` | `0` | Idle posts are disabled. A positive interval in seconds enables public idle messages |
 | `keepalive_message` | `keep` | Text of the quiet `/me` action sent when idle |
 
-**Upgrading from 0.1** requires an explicit `DRRR_CONFIG_PATH=config.txt` for legacy files. Choose one configuration source. The [legacy reader](config.example.txt) imports only `name`, `tc`, `roomID`, `qps`, `throttle` and `keepalive_interval`. Legacy `qps` means seconds between requests. All former top-level packages have moved under `nonebot.adapters.drrr`. Text is sent as regular chat by default. Use `bot.me()` for actions.
+## Choose a driver
+
+The [NoneBot driver](https://nonebot.dev/docs/advanced/driver) must support both HTTP and WebSocket clients. Choose one of these settings.
+
+| Use case | `.env` setting |
+| --- | --- |
+| Drrr client only | `DRIVER=~aiohttp` |
+| FastAPI service and Drrr client | `DRIVER=~fastapi+~aiohttp` |
+| `nonebot2[httpx,websockets]` installed | `DRIVER=~httpx+~websockets` or `DRIVER=~fastapi+~httpx+~websockets` |
+
+If registration reports a missing `HTTPClientMixin` or `WebSocketClientMixin`, check your driver settings and installed packages. If HTTPX reports `InvalidURL`, check IPv6 entries in `NO_PROXY` or use `~aiohttp`.
 
 ## Connection and recovery
 

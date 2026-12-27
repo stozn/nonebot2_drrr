@@ -1,53 +1,37 @@
 # NoneBot Adapter Drrr
 
-**简体中文** · [English](README.en.md) · [接口与事件速查](API_COVERAGE.md) · [配置示例](.env.example)
+**简体中文** · [English](README.en.md) · [下载 v0.3.0](https://github.com/stozn/nonebot2_drrr/releases/tag/v0.3.0) · [接口与事件速查](API_COVERAGE.md) · [配置示例](.env.example)
 
 将 [Drrr.com](https://drrr.com/) 房间接入 [NoneBot2](https://nonebot.dev/docs/advanced/adapter)。用 `on_command` 监听公聊和私信，用 `on_notice` 监听房间变化。一个进程可以连接多个账号，每个账号独立维护连接、成员列表和发送间隔。
 
-```python
-await bot.send(event, "收到")  # 从私信进来就回复私信
-```
-
-适配器负责登录、进房、事件转换和 API 调用。命令、权限策略和业务逻辑由你的 NoneBot 应用提供。启动时默认不发送欢迎语或定时消息。
+适配器负责登录、进房、收发消息和维护房间状态。命令和权限由你的插件处理。默认不发送欢迎语或定时消息。
 
 ## 快速接入
 
 ### 1. 安装
 
-需要 Python 3.11 及以上和 NoneBot 2.6 及以上的 2.x 版本。从本仓库根目录安装适配器和客户端驱动。
+在运行机器人的 Python 环境中执行以下命令。需要 **Python 3.11+**，安装时会一并安装 NoneBot 2.6 及以上的 2.x 版本和 aiohttp 客户端驱动依赖。
 
 ```sh
-python -m pip install ".[client]"
+python -m pip install "nonebot-adapter-drrr[client] @ https://github.com/stozn/nonebot2_drrr/releases/download/v0.3.0/nonebot_adapter_drrr-0.3.0-py3-none-any.whl"
 ```
 
-已有项目若已配置 HTTP 和 WebSocket 客户端驱动，可运行 `python -m pip install .`。适配器核心直接依赖 `nonebot2` 和 `pydantic`。`client` 额外安装官方 `~aiohttp` 驱动所需的 `aiohttp` 库。无需独立的 Socket.IO 服务或父项目。
-
-**从 0.2.x 升级**　原先只配置 `~fastapi` 的应用需要增加客户端驱动。安装 `.[client]` 后，可在应用的 `.env` 中选用下表配置。若在 `nonebot.init(driver=...)` 里写死了驱动，请一并更新，或去掉该参数以读取 `.env`。
-
-| 场景 | 驱动配置 |
-| --- | --- |
-| 仅运行客户端 | `DRIVER=~aiohttp` |
-| 已有 FastAPI 服务 | `DRIVER=~fastapi+~aiohttp` |
-| 已安装 `nonebot2[httpx,websockets]` | `DRIVER=~httpx+~websockets` 或 `DRIVER=~fastapi+~httpx+~websockets` |
-
-注册时会检查 `HTTPClientMixin` 和 `WebSocketClientMixin`。HTTP 调用通过 NoneBot 的 `Request` 和 `Adapter.request()` 交给 `driver.request()`。登录和进房依赖原始重定向状态与响应头，所以要求支持 `auto_redirects=False` 的 NoneBot 2.6。WebSocket 由 `Adapter.websocket()` 打开。适配器负责账号隔离和 Socket.IO 协议。参见[驱动配置](https://nonebot.dev/docs/advanced/driver)和[适配器指南](https://nonebot.dev/docs/developer/adapter-writing)。
-
-使用 SOCKS 代理时，HTTPX 与 WebSockets 可能还需要 `python -m pip install "httpx[socks]" "python-socks[asyncio]"`。Windows 上若遇到 `aiodns needs a SelectorEventLoop`，可改用第三种组合。如果 HTTPX 报 `InvalidURL`，请检查 `NO_PROXY` 里的 IPv6 地址格式，或使用默认的 `~aiohttp` 驱动。
+如果已经下载了本仓库的源码，在仓库根目录运行 `python -m pip install ".[client]"` 即可。
 
 ### 2. 配置账号
 
-把下面的配置放入**运行应用的工作目录**下的 `.env`，替换昵称和房间 ID。也可把 JSON 数组直接设为操作系统的 `DRRR_BOTS` 环境变量。
+在启动应用的目录创建 `.env`，将 `MyBot` 和 `YOUR_ROOM_ID` 换成机器人的昵称和目标房间 ID。
 
 ```dotenv
 DRIVER=~aiohttp
 DRRR_BOTS='[{"name":"MyBot","room_id":"YOUR_ROOM_ID","tripcode":""}]'
 ```
 
-`room_id` 可以填 ID，也可以粘贴完整的 `https://drrr.com/room/?id=…` 链接。第二个账号作为数组的第二个对象添加。账号名必须唯一，大小写视为相同。请把 `.env` 和 `cookies/` 留在本机。
+`room_id` 也接受完整的 `https://drrr.com/room/?id=…` 链接。使用 FastAPI 的项目可将第一行设为 `DRIVER=~fastapi+~aiohttp`。如果已在 `nonebot.init(driver=...)` 中指定驱动，请在该处设置。请勿提交 `.env` 和 `cookies/`。
 
 ### 3. 注册并启动
 
-在应用目录保存为 `app.py`。已有项目可只取注册适配器的语句，把命令处理器放入自己的插件。
+将下面的代码保存为与 `.env` 同目录的 `app.py`。已有 NoneBot 项目只需在 `nonebot.init()` 后注册一次 `Adapter`，再把命令处理器放入自己的插件。
 
 ```python
 import nonebot
@@ -137,7 +121,13 @@ flowchart TB
 - **分发**　按顺序维护房间状态，独立调度插件处理。等待下一条回复的插件不会阻塞后续消息。
 - **发送**　普通文本按 140 个字符分段。每段私信都带收件人，链接只附在最后一段。发送接口会等待服务端 HTTP 响应，网络结果不明确时不会自动重发。
 
-## 配置与迁移
+## 账号配置
+
+`DRRR_BOTS` 是 JSON 数组，每个对象代表一个账号和一间房。账号名不区分大小写，不能重复。也可以将数组设置为同名环境变量。
+
+```dotenv
+DRRR_BOTS='[{"name":"BotA","room_id":"ROOM_A"},{"name":"BotB","room_id":"ROOM_B"}]'
+```
 
 | `DRRR_BOTS` 中的字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -152,7 +142,17 @@ flowchart TB
 | `keepalive_interval` | `0` | 关闭空闲发言。正整数表示秒数，启用后会在房间公开发言 |
 | `keepalive_message` | `keep` | 空闲时用小字发送的 `/me` 动作正文 |
 
-**从 0.1 迁移**　旧的 `config.txt` 需要显式设置 `DRRR_CONFIG_PATH=config.txt`，与 `DRRR_BOTS` 二选一。[兼容配置](config.example.txt) 只读取 `name`、`tc`、`roomID`、`qps`、`throttle`、`keepalive_interval`。`qps` 在此处沿用旧语义，表示间隔秒数。原先的顶层包已移入 `nonebot.adapters.drrr`。默认发普通文本，动作消息请调用 `bot.me()`。
+## 选择驱动
+
+适配器需要 [NoneBot 驱动](https://nonebot.dev/docs/advanced/driver) 同时支持 HTTP 和 WebSocket 客户端。根据项目选择一组配置。
+
+| 使用场景 | `.env` 配置 |
+| --- | --- |
+| 仅连接 Drrr | `DRIVER=~aiohttp` |
+| 同时提供 FastAPI 服务 | `DRIVER=~fastapi+~aiohttp` |
+| 已安装 `nonebot2[httpx,websockets]` | `DRIVER=~httpx+~websockets` 或 `DRIVER=~fastapi+~httpx+~websockets` |
+
+如果启动时提示缺少 `HTTPClientMixin` 或 `WebSocketClientMixin`，请检查驱动配置和安装环境。使用 HTTPX 时若遇到 `InvalidURL`，可检查 `NO_PROXY` 中的 IPv6 地址格式，或选用 `~aiohttp`。
 
 ## 连接与恢复
 
