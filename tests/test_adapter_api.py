@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from nonebot.exception import ActionFailed, ApiNotAvailable, NetworkError
+from nonebot.log import logger
 from pydantic import ValidationError
 
 from nonebot.adapters.drrr import (
@@ -25,10 +26,11 @@ from nonebot.adapters.drrr import (
     RoomMessageEvent,
 )
 from nonebot.adapters.drrr.client import BotClient
+from nonebot.adapters.drrr.http import HttpSession
 from nonebot.adapters.drrr.models import Message as Talk
 from nonebot.adapters.drrr.models import MessageType, Room, UnknownMessage, User
 from nonebot.adapters.drrr.parser import Parser
-from nonebot.adapters.drrr.socket import SocketIOClient
+from nonebot.adapters.drrr.socket import NamespaceRejected, SocketIOClient
 
 
 def response(data, status=200):
@@ -451,12 +453,47 @@ class AdapterApiTests(unittest.IsolatedAsyncioTestCase):
         await self.bot._close_events(graceful=False)
         self.assertFalse(self.bot._events)
 
+    async def test_leave_warning_reaches_nonebot_without_raw_payload(self):
+        logs = []
+        sink = logger.add(logs.append, format="{message}")
+        try:
+            await self.client._on_sio_event("leave", {"reason": "do-not-log-this"})
+            await asyncio.gather(*self.bot._events)
+        finally:
+            logger.remove(sink)
+        entries = [str(line) for line in logs if "停止重连" in line]
+        self.assertEqual(len(entries), 1)
+        self.assertIn("Tester", entries[0])
+        self.assertIn("demo", entries[0])
+        self.assertNotIn("do-not-log-this", entries[0])
+        self.assertIsNone(self.client._rejoining)
+        self.client.sio.close.assert_called_once()
+
     async def test_inactive_and_wrong_room_are_ignored(self):
         await self.client._on_sio_event("new-talk", {"roomId": "other", "type": "message"})
         self.bot.handle_event.assert_not_awaited()
         await self.client._on_sio_event("leave", {"reason": "kick"})
         self.assertFalse(self.adapter.bots)
         self.assertFalse(self.client.room_connected)
+
+
+class AccountLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unexpected_socket_return_retries_but_namespace_refusal_stops(self):
+        account = BotConfig(name="Tester", room_id="demo")
+        adapter = Adapter(Mock(), settings=AdapterConfig(drrr_bots=[account]))
+        room = response({"roomId": "demo", "users": [{"id": "b", "name": "Tester"}]})
+        with (
+            patch.object(HttpSession, "login", return_value=True),
+            patch.object(HttpSession, "_get", return_value=room),
+            patch.object(
+                BotClient, "_connect_sio", side_effect=[None, NamespaceRejected("refused")]
+            ) as connect,
+            patch("nonebot.adapters.drrr.adapter.asyncio.sleep", new_callable=AsyncMock) as wait,
+        ):
+            await adapter._run(account)
+        self.assertEqual(connect.await_count, 2)
+        wait.assert_awaited_once_with(3)
+        self.assertFalse(adapter.bots)
 
 
 class SettingsTests(unittest.TestCase):

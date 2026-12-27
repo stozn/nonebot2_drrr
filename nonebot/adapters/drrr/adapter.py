@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from functools import partial
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 from curl_cffi.requests.exceptions import RequestException
 from nonebot.drivers import Driver
 from nonebot.exception import NetworkError
-from nonebot.log import logger
+from nonebot.log import LoguruHandler, logger
 
 from nonebot.adapters import Adapter as BaseAdapter
 from nonebot.adapters import Bot as BaseBot
@@ -22,6 +23,7 @@ from .config import AdapterConfig, BotConfig
 from .event import DrrrEvent, DrrrSocketEvent
 from .http import RoomUnavailable
 from .models import Message as Talk
+from .socket import NamespaceRejected
 
 
 class Adapter(BaseAdapter):
@@ -31,6 +33,13 @@ class Adapter(BaseAdapter):
 
     def __init__(self, driver: Driver, *, settings: AdapterConfig | None = None, **kwargs: Any):
         super().__init__(driver, **kwargs)
+        # Bridge only this adapter's HTTP, Socket.IO and room logs. Leave the
+        # application's root logger and any explicit package handler alone.
+        package_log = logging.getLogger(__package__)
+        if not package_log.handlers:
+            package_log.addHandler(LoguruHandler())
+            package_log.setLevel(logging.INFO)
+            package_log.propagate = False
         self.settings = settings or AdapterConfig.from_nonebot()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._stopping = False
@@ -65,8 +74,9 @@ class Adapter(BaseAdapter):
             started = time.monotonic()
             try:
                 await self._connect(account)
+                logger.info("Drrr {} stopped in room {}", account.name, account.room_id)
                 return
-            except RoomUnavailable as exc:
+            except (RoomUnavailable, NamespaceRejected) as exc:
                 logger.warning("Drrr room {} unavailable ({})", account.room_id, exc)
                 return
             except (NetworkError, RequestException, OSError, asyncio.TimeoutError) as exc:

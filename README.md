@@ -30,6 +30,8 @@ python -m pip install "nonebot2[fastapi]>=2.5,<3" .
 
 应用需配置 NoneBot 驱动。本例使用 `nonebot2[fastapi]`，已有驱动可以沿用。测试额外使用 `websockets` 启动本机模拟服务。构建源码包使用 `setuptools`。适配器直接连接 `drrr.com`，无需父项目、浏览器、Node.js、数据库或独立的 Socket.IO 服务。
 
+**网络层**　HTTP 和 WebSocket 共用 `curl_cffi` 会话。[NoneBot 编写适配器指南](https://nonebot.dev/docs/developer/adapter-writing) 中的 HTTP API 走 `Request` 和 `driver.request()`。本适配器直接发请求，驱动的 HTTP 中间件不会处理这些请求。
+
 ### 2. 配置账号
 
 把下面这一行放入**运行应用的工作目录**下的 `.env`，替换昵称和房间 ID。也可把 JSON 数组直接设为操作系统的 `DRRR_BOTS` 环境变量。
@@ -142,12 +144,24 @@ flowchart TB
 | `throttle` | `1.5` | 房间表单的最短发送间隔，单位为秒 |
 | `cookie_dir` | `cookies` | 账号会话目录，相对路径从进程工作目录计算 |
 | `raw_events` | `true` | 通过 `on_metaevent` 额外分发 `DrrrSocketEvent` |
+| `rejoin_on_unexplained_leave` | `true` | 自己离房且服务端未提供原因时，先检查状态再尝试恢复。设为 `false` 时停止连接 |
 | `keepalive_interval` | `0` | 关闭空闲发言。正整数表示秒数，启用后会在房间公开发言 |
 | `keepalive_message` | `keep` | 空闲时用小字发送的 `/me` 动作正文 |
 
 **从 0.1 迁移**　旧的 `config.txt` 需要显式设置 `DRRR_CONFIG_PATH=config.txt`，与 `DRRR_BOTS` 二选一。[兼容配置](config.example.txt) 只读取 `name`、`tc`、`roomID`、`qps`、`throttle`、`keepalive_interval`。`qps` 在此处沿用旧语义，表示间隔秒数。原先的顶层包已移入 `nonebot.adapters.drrr`。默认发普通文本，动作消息请调用 `bot.me()`。
 
-**排查连接**　未配置账号时，驱动只会给出警告。若账号已在另一间房，适配器会停止连接，避免在错误房间发言。收到踢出、封禁或明确离房事件后也会停止自动重连。
+## 连接与恢复
+
+进程运行中并不代表每个账号都在线。用 `nonebot.get_bots()` 查看已连接的账号，或监听驱动的 `on_bot_connect` 和 `on_bot_disconnect`。适配器默认将自己的连接日志转给 NoneBot，已配置专用日志处理器时沿用原设置。
+
+| 收到的信号 | 处理方式 |
+| --- | --- |
+| Socket.IO `leave` 或 `new-talk` 里的自身离房 | 两条路径使用相同规则。超时、连接中断或默认配置下原因缺失时，先下线并检查房间状态 |
+| `not-in-any-room` 或刷新时发现账号不在房间 | 合并重复通知。仍在原房则同步状态，回到大厅才申请重进。读取失败时等待下次检查 |
+| 调用 `leave_room()`、明确的 `leave` 原因、踢出、封禁或无法识别的非空原因 | 停止重连，取消进行中的恢复 |
+| 房间消失、账号在别的房间或服务器拒绝连接 | 停止该账号，其他账号继续运行 |
+
+房间恢复最多尝试六轮，每轮开始前依次等待 3、6、12、24、48、60 秒。耗尽次数后记录错误并停止该账号。恢复由事件触发，无需定时公开发言。不要用循环强制重启已停止的账号，以免在主动离房或被踢后重新进入。
 
 ## 本地验证
 

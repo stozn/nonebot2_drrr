@@ -159,7 +159,8 @@ class RoomTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
 
         with patch("nonebot.adapters.drrr.client.asyncio.sleep", new=pause):
-            task = asyncio.create_task(self.client._on_sio_event("not-in-any-room", {}))
+            await self.client._on_sio_event("not-in-any-room", {})
+            task = self.client._rejoining
             await asyncio.wait_for(blocked.wait(), timeout=1)
             await self.client._on_sio_event("not-in-any-room", {})
             release.set()
@@ -167,6 +168,123 @@ class RoomTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.client.room_connected)
         self.assertEqual(self.client.own_user.id, "b")
         self.client.http.join_room.assert_not_awaited()
+
+    async def test_self_leave_without_reason_restores_from_lobby_once(self):
+        transitions = []
+        self.client.connection_handler = transitions.append
+        self.client.http._get.side_effect = [
+            response({"roomId": ""}),
+            response({"profile": {"id": "new"}}),
+        ]
+
+        async def join(room_id, room):
+            self.assertEqual(room_id, "demo")
+            return room.update_from_json(
+                {"roomId": room_id, "users": [{"id": "new", "name": "Tester"}]}
+            )
+
+        self.client.http.join_room.side_effect = join
+        with patch("nonebot.adapters.drrr.client.asyncio.sleep", new_callable=AsyncMock) as wait:
+            await self.talk("leave", id="self", user="b")
+            self.assertFalse(self.client._online)
+            await self.client._on_sio_event("leave", None)
+            await self.client._on_sio_event("not-in-any-room", {})
+            await self.client._rejoining
+        wait.assert_awaited_once_with(3)
+        self.assertEqual(transitions, [False, True])
+        self.client.http.join_room.assert_awaited_once()
+        self.assertEqual(self.client.own_user.id, "new")
+        self.assertFalse(self.events)
+        self.client.sio.close.assert_not_called()
+
+    async def test_leave_sources_restore_only_after_a_valid_snapshot(self):
+        for source in ("new-talk", "leave", "reload"):
+            with self.subTest(source=source):
+                self.client.http._get.side_effect = [
+                    *([response([])] if source == "reload" else []),
+                    response({}, 503),
+                    response({"roomId": "demo", "users": [{"id": "b", "name": "Tester"}]}),
+                    response({"profile": {"id": "b"}}),
+                ]
+                with patch(
+                    "nonebot.adapters.drrr.client.asyncio.sleep", new_callable=AsyncMock
+                ) as wait:
+                    if source == "new-talk":
+                        await self.talk("leave", user="b", reason="timeout")
+                    else:
+                        await self.client._on_sio_event(source, {})
+                    await self.client._rejoining
+                self.assertEqual([c.args[0] for c in wait.await_args_list], [3, 6])
+                self.assertTrue(self.client._online)
+                self.assertEqual(self.client.own_user.id, "b")
+                self.client.http.join_room.assert_not_awaited()
+                self.client.sio.close.assert_not_called()
+
+    async def test_unexplained_leave_can_be_terminal(self):
+        self.client.config = self.client.config.model_copy(
+            update={"rejoin_on_unexplained_leave": False}
+        )
+        await self.talk("leave", user="b")
+        self.assertIsNone(self.client._rejoining)
+        self.client.sio.close.assert_called_once()
+
+    async def test_ban_interrupts_active_snapshot_and_does_not_wait_for_replay(self):
+        reading = asyncio.Event()
+
+        async def read(room):
+            reading.set()
+            await asyncio.Event().wait()
+
+        self.client.http.update_room_state = read
+        with patch("nonebot.adapters.drrr.client.asyncio.sleep", new_callable=AsyncMock):
+            await self.talk("leave", user="b")
+            await asyncio.wait_for(reading.wait(), timeout=1)
+        self.client._begin_recovery()
+        await asyncio.wait_for(self.talk("ban", to="b"), timeout=1)
+        with self.assertRaises(asyncio.CancelledError):
+            await self.client._rejoining
+        self.client.http.join_room.assert_not_awaited()
+        self.client.sio.close.assert_called_once()
+        self.assertTrue(self.client._leaving)
+
+    async def test_explicit_leave_terminates_pending_recovery(self):
+        await self.client._on_sio_event("leave", {"reason": "ping timeout"})
+        await self.talk("leave", user="b", reason="leave")
+        with self.assertRaises(asyncio.CancelledError):
+            await self.client._rejoining
+        self.client.http._get.assert_not_awaited()
+        self.client.sio.close.assert_called_once()
+
+    async def test_recovery_never_joins_over_a_different_room(self):
+        self.client.http._get.return_value = response({"roomId": "other"})
+        with patch("nonebot.adapters.drrr.client.asyncio.sleep", new_callable=AsyncMock):
+            await self.client._on_sio_event("leave", None)
+            await self.client._rejoining
+        self.assertFalse(self.client._online)
+        self.client.http.join_room.assert_not_awaited()
+        self.client.sio.close.assert_called_once()
+
+    async def test_recovery_has_a_retry_limit(self):
+        self.client.http._get.return_value = response({}, 503)
+        with patch("nonebot.adapters.drrr.client.asyncio.sleep", new_callable=AsyncMock) as wait:
+            await self.client._on_sio_event("leave", {"reason": "timeout"})
+            await self.client._rejoining
+        self.assertEqual([c.args[0] for c in wait.await_args_list], [3, 6, 12, 24, 48, 60])
+        self.client.http.join_room.assert_not_awaited()
+        self.client.sio.close.assert_called_once()
+        self.assertFalse(self.client.room_connected)
+
+    async def test_self_leave_talk_during_manual_leave_stops_even_if_http_fails(self):
+        async def leave(form):
+            await self.talk("leave", user="b")
+            return False
+
+        self.client.http.send_post = leave
+        with self.assertRaises(ActionFailed):
+            await self.client.send_forms([{"leave": "leave"}])
+        self.client.sio.close.assert_called_once()
+        self.assertIsNone(self.client._rejoining)
+        self.assertFalse(self.client.room_connected)
 
     async def test_snapshot_errors_do_not_trigger_an_unsolicited_join(self):
         self.client.http.login = AsyncMock(return_value=True)

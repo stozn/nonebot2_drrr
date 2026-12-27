@@ -40,6 +40,7 @@ class BotConfig(BaseModel):
     keepalive_interval: int = Field(default=0, ge=0)
     keepalive_message: str = Field(default="keep", min_length=1, max_length=136)
     raw_events: bool = True
+    rejoin_on_unexplained_leave: bool = True
 
     @field_validator("room_id", mode="before")
     @classmethod

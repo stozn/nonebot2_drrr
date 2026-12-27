@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
+from curl_cffi.requests.exceptions import RequestException
 from nonebot.exception import ActionFailed, NetworkError
 
 from .config import BotConfig
@@ -61,7 +62,7 @@ class BotClient:
         self._online = False
         self._leaving = False
         self._room_events = asyncio.Lock()
-        self._joining = asyncio.Lock()
+        self._rejoining: asyncio.Task[None] | None = None
         self._recovery: asyncio.Task[None] | None = None
         self._buffered: list[dict] = []
         self._connected_once = False
@@ -88,10 +89,13 @@ class BotClient:
         if self.config.keepalive_interval:
             self._keepalive = asyncio.create_task(self._keepalive_loop())
         await self._connect_sio()
+        if not self._leaving:
+            # Only an explicit session end should terminate Adapter._run normally.
+            raise NetworkError("Drrr", "Socket.IO loop returned unexpectedly")
 
     async def stop(self) -> None:
         self._end_session()
-        tasks = [t for t in (self._recovery, self._keepalive) if t]
+        tasks = [t for t in (self._recovery, self._rejoining, self._keepalive) if t]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -170,22 +174,31 @@ class BotClient:
             return
         if event == "leave":
             # 离房回执有时早于 POST 响应。服务器的终止事件优先于 HTTP 结果。
-            await self._handle_leave(data)
+            self._handle_leave("leave", data)
             self._dispatch_socket_event(event, data)
             return
-        if self._leaving:
+        # An HTTP leave can race its own talk receipt. During recovery a
+        # moderation event must also take priority over the replay buffer.
+        departure = (
+            event == "new-talk"
+            and isinstance(data, dict)
+            and data.get("type") in ("leave", "kick", "ban")
+        )
+        if self._leaving and not (self.room_connected and departure):
             return
         if event not in {"new-talk", "rewind", "rewind-done", "reload"}:
             self._dispatch_socket_event(event, data)
             if event == "not-in-any-room":
-                await self._rejoin()
+                self._start_rejoin(event, "不在房间")
             return
         async with self._room_events:
-            if self._leaving:
+            if self._leaving and not (self.room_connected and departure):
                 return
             self._dispatch_socket_event(event, data)
             if event == "new-talk":
-                if self._recovery and isinstance(data, dict):
+                if departure and (self._leaving or not self.room_connected):
+                    await self._handle_talk(data)
+                elif self._recovery and isinstance(data, dict):
                     self._buffered.append(data)
                 else:
                     await self._handle_talk(data)
@@ -279,76 +292,90 @@ class BotClient:
         self.room_connected = False
         self._leaving = True
         self._set_online(False)
+        if self._rejoining and self._rejoining is not asyncio.current_task():
+            self._rejoining.cancel()
         if self.sio:
             self.sio.close()
 
-    async def _handle_leave(self, data: Any) -> None:
-        """仅恢复明确的超时或断线，主动离开、管理操作和未知原因均停止。"""
+    def _handle_leave(self, source: str, data: Any) -> None:
+        """Apply the same policy to a Socket.IO leave and our own leave talk."""
         reason = data.get("reason") if isinstance(data, dict) else data
-        reason = reason.strip().lower() if isinstance(reason, str) else ""
-        if not self._leaving and reason in {
-            "timeout",
-            "disconnect",
-            "ping timeout",
-            "transport close",
-        }:
-            self.logger.warning("房间连接中断（%s），尝试恢复原房间", reason)
-            await self._rejoin()
+        if isinstance(reason, str):
+            reason = reason.strip().lower()
+        elif reason is not None:
+            reason = "unknown"
+        transient = {"timeout", "disconnect", "ping timeout", "transport close"}
+        if not self._leaving and (
+            reason in transient or (not reason and self.config.rejoin_on_unexplained_leave)
+        ):
+            self._start_rejoin(source, reason or "未提供")
             return
-        label = {"leave": "leave", "kick": "kick", "ban": "ban", "": "未提供"}.get(
-            reason, "其他原因"
+        # Never log arbitrary server payloads or treat an unknown refusal as a timeout.
+        label = reason if reason in {"leave", "kick", "ban"} else "其他" if reason else "未提供"
+        if self._leaving:
+            label = "主动离房"
+        self.logger.warning(
+            "%s 房间 %s 收到 %s（%s），停止重连", self.name, self.room_id, source, label
         )
-        self.logger.warning("服务器通知离房（%s），停止重连", label)
         self._end_session()
 
-    async def _rejoin(self) -> None:
-        """只有丢失房间状态时才尝试恢复，合并并发通知。"""
-        if self._leaving or self._joining.locked():
+    def _start_rejoin(self, source: str, reason: str) -> None:
+        # Never sleep under _room_events. A subsequent kick/ban must be able
+        # to cancel recovery, including while the fresh snapshot is in flight.
+        if self._leaving or (self._rejoining and not self._rejoining.done()):
             return
-        async with self._joining:
-            self.room_connected = False
-            self._set_online(False)
-            self.own_user = None
+        self.logger.warning(
+            "%s 房间 %s 收到 %s（%s），将核对房间状态", self.name, self.room_id, source, reason
+        )
+        self.room_connected = False
+        self._set_online(False)
+        self._rejoining = asyncio.create_task(self._rejoin(), name=f"drrr:rejoin:{self.name}")
+
+    async def _rejoin(self) -> None:
+        """Check membership before every join. Keep the old ID for moderation events."""
+        try:
             for delay in (3, 6, 12, 24, 48, 60):
                 await asyncio.sleep(delay)
                 if self._leaving:
                     return
                 room = Room()
-                # 恢复过程中可能已进房但尚未收到快照，不重复提交进房请求。
                 try:
                     present = await self.http.update_room_state(room)
-                except Exception:
-                    self.logger.warning("恢复时暂时无法读取房间状态")
+                    if self._leaving:
+                        return
+                    if not present and not await self.http.join_room(self.room_id, room):
+                        self.logger.warning("%s 暂时无法确认进房，稍后重试", self.name)
+                        continue
+                except (RequestException, NetworkError, OSError, asyncio.TimeoutError) as exc:
+                    self.logger.warning(
+                        "%s 恢复房间时网络异常（%s），稍后重试", self.name, type(exc).__name__
+                    )
                     continue
                 if self._leaving:
                     return
-                if not present:
-                    try:
-                        if not await self.http.join_room(self.room_id, room):
-                            continue
-                    except RoomUnavailable as exc:
-                        self.logger.warning("无法重新进入房间 %s（%s）", self.room_id, exc)
-                        self._end_session()
-                        return
-                    except (NetworkError, OSError, asyncio.TimeoutError):
-                        self.logger.warning("重新进房时网络异常，稍后重试")
-                        continue
+                if room.room_id != self.room_id:
+                    raise RoomUnavailable("Account is in a different room")
+                self.room = room
+                await self._load_own_user()
                 if self._leaving:
                     return
-                if room.room_id != self.room_id:
-                    self.logger.error("恢复时检测到不同房间，已停止")
-                    self._end_session()
-                    return
-                self.room = room
-                self.history.mark_joined()
-                await self._load_own_user()
-                if not self._leaving:
-                    self.room_connected = True
-                    self._set_online(bool(self.sio and self.sio.is_connected()))
-                    self.logger.info("重新加入房间【%s】", room.name)
+                if not present:
+                    self.history.mark_joined()
+                self.room_connected = True
+                self._set_online(bool(self.sio and self.sio.is_connected()))
+                self.logger.info(
+                    "%s 已恢复房间 %s（%s）",
+                    self.name,
+                    self.room_id,
+                    "仍在房间" if present else "重新加入",
+                )
                 return
-            self.logger.error("无法重新进入房间，停止接收")
-            self._end_session()
+            self.logger.error("%s 房间 %s 恢复重试已用尽，停止重连", self.name, self.room_id)
+        except RoomUnavailable as exc:
+            self.logger.warning("%s 无法恢复房间 %s（%s），停止重连", self.name, self.room_id, exc)
+        except Exception:
+            self.logger.exception("%s 恢复房间 %s 失败，停止重连", self.name, self.room_id)
+        self._end_session()
 
     async def _refresh_room(self) -> None:
         try:
@@ -357,15 +384,17 @@ class BotClient:
             self.logger.warning("Account moved to another room, stopping")
             self._end_session()
             return
-        except (NetworkError, OSError, asyncio.TimeoutError):
+        except (RequestException, NetworkError, OSError, asyncio.TimeoutError):
             self.logger.warning("Could not refresh the Drrr room snapshot")
             return
-        if present and self.own_user:
+        if not present:
+            self._start_rejoin("reload", "不在房间")
+        elif self.own_user:
             self.own_user = self.room.users.get(self.own_user.id, self.own_user)
 
     async def _load_own_user(self) -> None:
         """从房间用户表定位自己的 User 对象。"""
-        self.own_user = None
+        found = None
         # 从 /room/?api=json 获取 profile.uid
         try:
             resp = await self.http.request("GET", "/room/?api=json")
@@ -373,13 +402,21 @@ class BotClient:
             profile = data.get("profile") or {}
             uid = profile.get("id") or profile.get("uid")
             if uid:
-                self.own_user = self.room.users.get(str(uid))
-        except (OSError, NetworkError, ValueError, AttributeError, asyncio.TimeoutError):
+                found = self.room.users.get(str(uid))
+        except (
+            RequestException,
+            OSError,
+            NetworkError,
+            ValueError,
+            AttributeError,
+            asyncio.TimeoutError,
+        ):
             self.logger.debug("Drrr profile unavailable, checking room members")
-        if self.own_user is None:
+        if found is None:
             matches = [user for user in self.room.users.values() if user.name == self.name]
             if len(matches) == 1:
-                self.own_user = matches[0]
+                found = matches[0]
+        self.own_user = found
 
     # ------------------------------------------------------------------
     # 消息处理
@@ -408,6 +445,12 @@ class BotClient:
                 MessageType.DM_URL,
                 MessageType.JOIN,
             )
+        ):
+            return
+        if not self.room_connected and msg.type not in (
+            MessageType.LEAVE,
+            MessageType.KICK,
+            MessageType.BAN,
         ):
             return
         if await self._apply_room_event(msg) and self.message_handler is not None:
@@ -439,7 +482,7 @@ class BotClient:
             if msg.sender and msg.sender.id:
                 room.users.pop(msg.sender.id, None)
                 if msg.sender.id == own_id:
-                    self._end_session()
+                    self._handle_leave("new-talk/leave", msg.raw)
                     return False
             else:
                 refresh = True
@@ -459,7 +502,7 @@ class BotClient:
                     if kind == MessageType.BAN:
                         room.banned_ids.add(uid)
                     if uid == own_id:
-                        self._end_session()
+                        self._handle_leave("new-talk/" + kind.value, kind.value)
         elif (
             isinstance(msg, RoomEvent)
             and kind == MessageType.GAME_DEFAULT
@@ -518,6 +561,7 @@ class BotClient:
                         )
                     sent += 1
                     if leaving:
+                        self.logger.info("%s 主动离开房间 %s，停止重连", self.name, self.room_id)
                         self._end_session()
                     if ("message" in form and "to" not in form) or "music" in form:
                         self._last_public = time.monotonic()

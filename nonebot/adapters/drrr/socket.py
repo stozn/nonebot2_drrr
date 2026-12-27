@@ -17,7 +17,7 @@ from nonebot.exception import NetworkError
 WS_URL = "wss://drrr.com/conn/"
 
 
-class _NamespaceRejected(ConnectionRefusedError):
+class NamespaceRejected(ConnectionRefusedError):
     """The server explicitly refused the default Socket.IO namespace."""
 
 
@@ -88,9 +88,8 @@ class SocketIOClient:
                 except asyncio.CancelledError:
                     if not self._closed.is_set():
                         raise
-                except _NamespaceRejected:
-                    self.logger.warning("Drrr refused the Socket.IO namespace connection")
-                    break
+                except NamespaceRejected:
+                    raise
                 except (CurlError, OSError, NetworkError, asyncio.TimeoutError, ValueError) as exc:
                     self.logger.warning("Drrr socket closed (%s), reconnecting", type(exc).__name__)
                 finally:
@@ -149,7 +148,7 @@ class SocketIOClient:
             if frame.startswith("40"):
                 break
             if frame.startswith("44"):
-                raise _NamespaceRejected("Socket.IO namespace rejected")
+                raise NamespaceRejected("Socket.IO namespace rejected")
             if not frame.startswith("2"):
                 raise ConnectionError("Expected a Socket.IO connect frame")
             await self._handle_frame(frame)
@@ -167,7 +166,9 @@ class SocketIOClient:
         if frame.startswith("2"):
             await self._write("3" + frame[1:])
             return
-        if not frame or frame.startswith(("1", "41", "44")):
+        if frame.startswith("44"):
+            raise NamespaceRejected("Socket.IO namespace rejected")
+        if not frame or frame.startswith(("1", "41")):
             raise ConnectionError("Drrr closed the connection")
         if not frame.startswith("42"):
             return

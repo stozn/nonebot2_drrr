@@ -49,6 +49,13 @@ class ApplicationTest(unittest.IsolatedAsyncioTestCase):
         connected = {}
         replies_done, notices_done, raw_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
         offline, reconnected = asyncio.Event(), asyncio.Event()
+        restored, replied = asyncio.Event(), asyncio.Event()
+        in_lobby = False
+
+        @driver.on_bot_connect
+        async def on_connect(bot: Bot):
+            if bot.self_id == "First" and offline.is_set():
+                restored.set()
 
         @driver.on_bot_disconnect
         async def on_disconnect(bot: Bot):
@@ -94,6 +101,8 @@ class ApplicationTest(unittest.IsolatedAsyncioTestCase):
 
         async def read(session, url, **kwargs):
             if url.endswith("/json.php?fast=1"):
+                if session.username == "First" and in_lobby:
+                    return response({"roomId": ""})
                 return response(
                     {
                         "roomId": "one" if session.username == "First" else "two",
@@ -106,11 +115,20 @@ class ApplicationTest(unittest.IsolatedAsyncioTestCase):
                 return response({"profile": {"id": "b"}})
             raise AssertionError(url)
 
+        async def rejoin(session, room_id, room):
+            nonlocal in_lobby
+            self.assertTrue(in_lobby)
+            self.assertEqual((session.username, room_id), ("First", "one"))
+            in_lobby = False
+            return await session.update_room_state(room)
+
         def received(request, headers, body):
             self.assertEqual(request, "POST /room/?ajax=1&api=json HTTP/1.1")
             writes.append((headers["x-test-account"], body))
             if len(writes) == 9:
                 replies_done.set()
+            if len(writes) == 10:
+                replied.set()
 
         async def serve_socket(ws):
             name = ws.request.headers["X-Test-Account"]
@@ -146,6 +164,7 @@ class ApplicationTest(unittest.IsolatedAsyncioTestCase):
                 patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}),
                 patch.object(HttpSession, "login", login),
                 patch.object(HttpSession, "_get", read),
+                patch.object(HttpSession, "join_room", rejoin),
                 patch.object(HttpSession, "_post", write),
                 patch(
                     "nonebot.adapters.drrr.client.SocketIOClient",
@@ -208,6 +227,19 @@ class ApplicationTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(notices, [("First", "join", "v")])
                     self.assertEqual(socket_events, [("First", "new-talk")] * 4)
                     self.assertNotIn("v", second.room.users)
+                    # A self leave with no reason used to silently end this account.
+                    in_lobby = True
+                    await deliver("First", {"type": "leave", "id": "5", "user": "b"})
+                    await asyncio.wait_for(offline.wait(), timeout=3)
+                    self.assertEqual(set(nonebot.get_bots()), {"Second"})
+                    await asyncio.wait_for(restored.wait(), timeout=8)
+                    self.assertFalse(in_lobby)
+                    self.assertIs(nonebot.get_bot("First"), first)
+                    self.assertFalse(adapter._tasks["First"].done())
+                    await deliver("First", dict(message, id="6"))
+                    await asyncio.wait_for(replied.wait(), timeout=5)
+                    self.assertEqual(writes[-1], ("First", {"message": ["pong"]}))
+                    offline.clear()
                     await connected["First"].send("41")
                     await asyncio.wait_for(offline.wait(), timeout=3)
                     self.assertEqual(set(nonebot.get_bots()), {"Second"})

@@ -30,6 +30,8 @@ python -m pip install "nonebot2[fastapi]>=2.5,<3" .
 
 The application needs a NoneBot driver. This example uses `nonebot2[fastapi]`. You can keep an existing driver. Tests use `websockets` for a local server. Source builds use `setuptools`. The adapter connects directly to `drrr.com` and requires no parent project, browser, Node.js, database or separate Socket.IO service.
 
+**Transport.** HTTP and WebSocket traffic share a `curl_cffi` session. The [NoneBot adapter guide](https://nonebot.dev/docs/developer/adapter-writing) routes HTTP APIs through `Request` and `driver.request()`. This adapter makes requests directly, so driver HTTP middleware does not see them.
+
 ### 2. Configure an account
 
 Add the following line to `.env` in **the working directory of your application**. Replace the nickname and room ID. Alternatively, set the `DRRR_BOTS` environment variable to the JSON array.
@@ -142,12 +144,24 @@ flowchart TB
 | `throttle` | `1.5` | Minimum seconds between room form submissions |
 | `cookie_dir` | `cookies` | Session directory, relative to the working directory |
 | `raw_events` | `true` | Also publish `DrrrSocketEvent` through `on_metaevent` |
+| `rejoin_on_unexplained_leave` | `true` | Check membership and recover if the server omits the reason for the bot’s departure. Set to `false` to stop instead |
 | `keepalive_interval` | `0` | Idle posts are disabled. A positive interval in seconds enables public idle messages |
 | `keepalive_message` | `keep` | Text of the quiet `/me` action sent when idle |
 
 **Upgrading from 0.1** requires an explicit `DRRR_CONFIG_PATH=config.txt` for legacy files. Choose one configuration source. The [legacy reader](config.example.txt) imports only `name`, `tc`, `roomID`, `qps`, `throttle` and `keepalive_interval`. Legacy `qps` means seconds between requests. All former top-level packages have moved under `nonebot.adapters.drrr`. Text is sent as regular chat by default. Use `bot.me()` for actions.
 
-**Connection issues** appear in the logs. An empty account list produces a warning. If an account is already in a different room, the adapter stops that connection to prevent misdirected messages. A kick, ban or explicit leave also stops automatic reconnects.
+## Connection and recovery
+
+The process can keep running when an account is offline. Inspect `nonebot.get_bots()` or use the driver's `on_bot_connect` and `on_bot_disconnect` hooks. The adapter forwards connection logs to NoneBot by default and respects an existing handler on its package logger.
+
+| Signal | Behavior |
+| --- | --- |
+| Socket.IO `leave` or the bot’s own leave in `new-talk` | Both follow the same rules. Timeouts, disconnects and, by default, missing reasons take the bot offline for a membership check |
+| `not-in-any-room` or a refresh showing no room | Coalesce duplicate events. Refresh the original room if still present. Apply to join only from the lobby. Retry failed reads before acting |
+| `leave_room()`, an explicit `leave` reason, kick, ban or unrecognized nonempty reason | Stop the account and cancel any pending recovery |
+| Missing room, account in a different room or server refusal | Stop the affected account. Other accounts continue running |
+
+Room recovery waits 3, 6, 12, 24, 48 and 60 seconds before successive attempts. After six failed attempts the adapter logs an error and stops the account. Recovery is event-driven and requires no public idle posts. A watchdog that restarts every stopped account can rejoin after an intentional departure or kick.
 
 ## Local verification
 
