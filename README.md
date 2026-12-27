@@ -20,6 +20,16 @@ await bot.send(event, "收到")  # 从私信进来就回复私信
 python -m pip install "nonebot2[fastapi]>=2.5,<3" .
 ```
 
+**依赖说明**　[pyproject.toml](pyproject.toml) 声明了三个直接运行依赖，安装时由 pip 一并解析。
+
+| 包 | 用途 |
+| --- | --- |
+| `nonebot2>=2.5,<3` | 驱动生命周期、事件分发和插件接口 |
+| `pydantic>=2.7,<3` | 配置校验和事件模型 |
+| `curl_cffi>=0.17.1,<1` | Drrr 的 HTTP 会话与 WebSocket 传输 |
+
+应用需配置 NoneBot 驱动。本例使用 `nonebot2[fastapi]`，已有驱动可以沿用。测试额外使用 `websockets` 启动本机模拟服务。构建源码包使用 `setuptools`。适配器直接连接 `drrr.com`，无需父项目、浏览器、Node.js、数据库或独立的 Socket.IO 服务。
+
 ### 2. 配置账号
 
 把下面这一行放入**运行应用的工作目录**下的 `.env`，替换昵称和房间 ID。也可把 JSON 数组直接设为操作系统的 `DRRR_BOTS` 环境变量。

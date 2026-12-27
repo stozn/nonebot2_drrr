@@ -78,9 +78,9 @@ class UserRegistry(dict[str, User]):
 
     __slots__ = ()
 
-    def find_by_name(self, name: str) -> User | None:
+    def find_by_name(self, name: str, *, tc: str | None = None) -> User | None:
         for user in self.values():
-            if user.name == name:
+            if user.name == name and (not tc or user.tc == tc):
                 return user
         return None
 

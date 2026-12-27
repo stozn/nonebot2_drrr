@@ -1,2 +1,4 @@
-# Install the local adapter plus the test driver.
+# Development install. Runtime constraints live in pyproject.toml.
+# "pip install ." installs nonebot2, pydantic and curl_cffi with their dependencies.
+# The test extra also installs the FastAPI driver and a local WebSocket test server.
 .[test]

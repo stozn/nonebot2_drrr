@@ -16,7 +16,6 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from typing_extensions import Self
 
 
 class BotConfig(BaseModel):
@@ -66,7 +65,7 @@ class BotConfig(BaseModel):
         return value
 
     @classmethod
-    def from_file(cls, path: Path) -> Self:
+    def from_file(cls, path: Path) -> BotConfig:
         values = {}
         for line in path.read_text(encoding="utf-8-sig").splitlines():
             key, sep, value = line.partition("=")
@@ -88,7 +87,7 @@ class AdapterConfig(BaseModel):
     drrr_config_path: Path | None = None
 
     @classmethod
-    def from_nonebot(cls) -> Self:
+    def from_nonebot(cls) -> AdapterConfig:
         from nonebot import get_plugin_config
 
         settings = get_plugin_config(cls)
@@ -107,7 +106,7 @@ class AdapterConfig(BaseModel):
         return settings
 
     @model_validator(mode="after")
-    def validate_accounts(self) -> Self:
+    def validate_accounts(self) -> AdapterConfig:
         if self.drrr_config_path and self.drrr_bots:
             raise ValueError("Choose DRRR_BOTS or DRRR_CONFIG_PATH")
         if len({b.name.casefold() for b in self.drrr_bots}) != len(self.drrr_bots):

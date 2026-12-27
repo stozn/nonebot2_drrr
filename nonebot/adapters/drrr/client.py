@@ -542,7 +542,10 @@ class BotClient:
                     self.logger.warning("Room keepalive failed")
 
     def find_user(self, name: str | None = None, tc: str | None = None) -> str | None:
-        for user in self.room.users.values():
-            if (name or tc) and (not name or user.name == name) and (not tc or user.tc == tc):
-                return user.id
-        return None
+        if name:
+            user = self.room.users.find_by_name(name, tc=tc)
+        elif tc:
+            user = self.room.users.find_by_tc(tc)
+        else:
+            return None
+        return user.id if user else None

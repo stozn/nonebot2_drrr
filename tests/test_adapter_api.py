@@ -274,6 +274,14 @@ class AdapterApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.forms(), [])
         self.assertEqual(self.adapter.driver._bot_connect.call_count, 2)
 
+    async def test_member_lookup_accepts_a_tripcode_to_disambiguate_names(self):
+        self.bot.room.users["v"] = User("v", "Player", tc="other")
+        self.assertEqual(self.bot.find_user(name="Player"), "u")
+        self.assertEqual(self.bot.find_user(tc="other"), "v")
+        self.assertEqual(await self.bot.call_api("find_user", name="Player", tc="other"), "v")
+        self.assertIsNone(self.bot.find_user(name="Tester", tc="other"))
+        self.assertIsNone(self.bot.find_user())
+
     async def test_notices_update_room_before_dispatch(self):
         event = await self.talk(type="join", user={"id": "v", "name": "Visitor"})
         self.assertIsInstance(event, DrrrNoticeEvent)

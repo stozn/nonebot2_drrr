@@ -253,16 +253,3 @@ class Parser:
         if "tripcode" in to_data or "name" in to_data:
             return User.from_json(to_data)
         return uid
-
-    def talks_to_messages(self, talks: list[dict[str, Any]], room: Room) -> list[Message]:
-        """解析 talks 数组。"""
-        result: list[Message] = []
-        for talk in talks:
-            try:
-                msg = self.talk_to_message(talk, room)
-            except Exception:
-                self.logger.exception("消息解析失败")
-                msg = None
-            if msg is not None:
-                result.append(msg)
-        return result

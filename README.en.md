@@ -20,6 +20,16 @@ Run this in the repository root with Python 3.10 or later. If you already have a
 python -m pip install "nonebot2[fastapi]>=2.5,<3" .
 ```
 
+**Dependencies.** Pip resolves the three direct runtime dependencies declared in [pyproject.toml](pyproject.toml).
+
+| Package | Purpose |
+| --- | --- |
+| `nonebot2>=2.5,<3` | Driver lifecycle, event dispatch and plugin interfaces |
+| `pydantic>=2.7,<3` | Configuration validation and event models |
+| `curl_cffi>=0.17.1,<1` | Drrr HTTP sessions and WebSocket transport |
+
+The application needs a NoneBot driver. This example uses `nonebot2[fastapi]`. You can keep an existing driver. Tests use `websockets` for a local server. Source builds use `setuptools`. The adapter connects directly to `drrr.com` and requires no parent project, browser, Node.js, database or separate Socket.IO service.
+
 ### 2. Configure an account
 
 Add the following line to `.env` in **the working directory of your application**. Replace the nickname and room ID. Alternatively, set the `DRRR_BOTS` environment variable to the JSON array.
