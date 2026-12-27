@@ -1,11 +1,7 @@
-# Copy this file to config.txt and enter your Drrr account and room details.
+# For DRRR_CONFIG_PATH only. Use .env.example for new applications.
 name = YOUR_DRRR_NAME
 tc =
-avatar = setton
-agent = Bot
 roomID = YOUR_ROOM_ID
 throttle = 1.5
 qps = 0.5
-poll_interval = 3
-keepalive_interval = 300
-admin_tc =
+keepalive_interval = 0

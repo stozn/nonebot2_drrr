@@ -4,27 +4,32 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nonebot-adapter-drrr"
-version = "0.1.0"
-description = "A NoneBot2 adapter for Drrr.com"
+version = "0.2.0"
+description = "Drrr.com room events and actions for NoneBot2"
+readme = "README.md"
 requires-python = ">=3.10,<4"
 dependencies = [
-  "nonebot2[fastapi]>=2.5,<3",
-  "curl_cffi>=0.16.0",
+  "nonebot2>=2.5,<3",
+  "pydantic>=2.7,<3",
+  "curl_cffi>=0.17.1,<1",
 ]
 
-[tool.setuptools]
-py-modules = ["bot"]
+[project.optional-dependencies]
+test = ["nonebot2[fastapi]>=2.5,<3", "websockets>=14,<19"]
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = [
-  "nonebot.adapters.drrr*",
-  "core*",
-  "models*",
-  "net*",
-  "sio*",
-]
+include = ["nonebot.adapters.drrr", "nonebot.adapters.drrr.*"]
 namespaces = true
 
-[tool.nonebot]
-adapters = ["nonebot.adapters.drrr"]
+[tool.setuptools.package-data]
+"nonebot.adapters.drrr" = ["py.typed"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["F", "E9", "I", "B", "ASYNC", "UP"]
+
+[tool.mypy]
+explicit_package_bases = true
+files = ["nonebot/adapters/drrr"]

@@ -1,186 +1,149 @@
-# NoneBot2 Drrr Adapter / NoneBot2 Drrr 适配器
+# NoneBot Adapter Drrr
 
-**English** · A standalone NoneBot2 adapter for Drrr.com. This repository contains the adapter and the Drrr transport/runtime code it needs. It does not bundle game modules, room-specific plugins, or a complete bot application.
+**简体中文** · [English](README.en.md) · [接口与事件速查](API_COVERAGE.md) · [配置示例](.env.example)
 
-**中文** · 一个独立的 Drrr.com NoneBot2 适配器仓库。仓库只包含适配器及其必需的 Drrr 传输和运行时代码，不包含桌游、房间业务插件或完整机器人应用。
+将 [Drrr.com](https://drrr.com/) 房间接入 [NoneBot2](https://nonebot.dev/docs/advanced/adapter)。用 `on_command` 监听公聊和私信，用 `on_notice` 监听房间变化。一个进程可以连接多个账号，每个账号独立维护连接、成员列表和发送间隔。
 
-## Overview / 项目简介
+```python
+await bot.send(event, "收到")  # 从私信进来就回复私信
+```
 
-The adapter connects Drrr's authenticated HTTP endpoints and Socket.IO room connection to NoneBot2. Incoming talks are parsed into typed Drrr models and dispatched as NoneBot message, notice, or meta events. Raw Socket.IO events are preserved as meta events, including event names and payloads.
+适配器负责登录、进房、事件转换和 API 调用。命令、权限策略和业务逻辑由你的 NoneBot 应用提供。启动时默认不发送欢迎语或定时消息。
 
-适配器把 Drrr 的登录态 HTTP 接口和房间 Socket.IO 连接接入 NoneBot2。收到的消息会解析成带类型的 Drrr 模型，再转换为 NoneBot 消息、通知或元事件；原始 Socket.IO 事件会保留事件名和 payload。
+## 快速接入
 
-The repository includes BotClient, the HTTP session, the Socket.IO client, and the parser because they implement the Drrr protocol used by the adapter. Bot commands and game behavior belong in the consuming NoneBot application.
+### 1. 安装
 
-仓库保留 BotClient、HTTP 会话、Socket.IO 客户端和消息解析器，因为它们负责适配器所需的 Drrr 协议实现。机器人命令和桌游逻辑应放在使用此适配器的 NoneBot 应用中。
+在本仓库根目录执行。需要 Python 3.10 及以上。已有 NoneBot 应用和驱动时，只需运行 `python -m pip install .`。
 
-## Architecture / 架构
+```sh
+python -m pip install "nonebot2[fastapi]>=2.5,<3" .
+```
 
-~~~mermaid
-flowchart LR
-    Drrr["Drrr.com 房间<br/>Room, HTTP API, Socket.IO"]
+### 2. 配置账号
 
-    subgraph Adapter["NoneBot2 Drrr Adapter"]
-        Driver["NoneBot Driver"]
-        Lifecycle["Adapter lifecycle + API router<br/>启动、重连、停止、API 分发"]
-        Bot["Drrr Bot facade<br/>send / call_api"]
-        Events["DrrrEvent models<br/>message / notice / meta"]
-        Matchers["Application matchers<br/>应用侧插件"]
-    end
+把下面这一行放入**运行应用的工作目录**下的 `.env`，替换昵称和房间 ID。也可把 JSON 数组直接设为操作系统的 `DRRR_BOTS` 环境变量。
 
-    subgraph Runtime["Drrr protocol runtime"]
-        Client["BotClient<br/>room state / throttling"]
-        HTTP["HttpSession<br/>curl_cffi / cookies / PoW"]
-        SIO["SIoClient<br/>Engine.IO / Socket.IO"]
-        Parser["Parser + Drrr models"]
-    end
+```dotenv
+DRRR_BOTS='[{"name":"MyBot","room_id":"YOUR_ROOM_ID","tripcode":""}]'
+```
 
-    Driver --> Lifecycle
-    Lifecycle --> Client
-    Client <--> HTTP
-    Client <--> SIO
-    HTTP <--> Drrr
-    SIO <--> Drrr
-    Client --> Parser
-    Parser --> Events
-    Events --> Matchers
-    Matchers --> Bot
-    Bot --> Lifecycle
-    Lifecycle --> Client
-~~~
+`room_id` 可以填 ID，也可以粘贴完整的 `https://drrr.com/room/?id=…` 链接。第二个账号作为数组的第二个对象添加。账号名必须唯一，大小写视为相同。请把 `.env` 和 `cookies/` 留在本机。
 
-### Event flow / 事件流
+### 3. 注册并启动
 
-~~~mermaid
-sequenceDiagram
-    participant Room as Drrr room
-    participant SIO as SIoClient
-    participant Client as BotClient
-    participant Parser as Parser
-    participant Adapter as NoneBot adapter
-    participant Matcher as Application matcher
+在应用目录保存为 `app.py`。已有项目可只取注册适配器的语句，把命令处理器放入自己的插件。
 
-    Room->>SIO: new-talk / room event
-    SIO->>Client: event name + payload
-    Client->>Parser: normalize talk and update room state
-    Parser->>Adapter: typed Message
-    Adapter->>Matcher: DrrrMessageEvent / DrrrSocketEvent
-    Matcher->>Adapter: Bot.send() / Bot.call_api()
-    Adapter->>Client: Drrr action
-    Client->>Room: authenticated HTTP or Socket.IO
-~~~
-
-## Features / 功能
-
-| English | 中文 |
-| --- | --- |
-| Drrr login, room joining, challenge solving, reconnect, and room-state recovery | Drrr 登录、入房、挑战计算、断线重连和房间状态恢复 |
-| Message, DM, URL, room notice, and raw Socket.IO event mapping | 普通消息、私信、链接、房间通知和原始 Socket.IO 事件映射 |
-| Public/private replies, quiet text, /me, mentions, music, moderation, and room settings | 公屏/私信回复、小字、/me、提及、音乐、管理操作和房间设置 |
-| Generic same-origin HTTP and Socket.IO calls for additional Drrr operations | 同源通用 HTTP 与 Socket.IO 调用，可访问其他 Drrr 操作 |
-| Unknown incoming message types retain their original type and payload | 未知消息类型保留原始类型和 payload |
-| Global request throttling and queued room sends | 全局请求限速和房间发送队列 |
-
-See [API_COVERAGE.md](API_COVERAGE.md) for the current HTTP, Socket.IO, and event mapping. It records the known bot-facing API surface; Drrr does not publish a stable complete server API specification. Browser Push API subscription creation remains browser-owned.
-
-当前 HTTP、Socket.IO 和事件映射见 [API_COVERAGE.md](API_COVERAGE.md)。该清单覆盖目前识别到的 bot 侧接口；Drrr 没有公开稳定且完整的服务端 API 规范。浏览器 Push API 订阅的创建仍由浏览器负责。
-
-## Install / 安装
-
-Requires Python 3.10 or newer. Install this repository into a NoneBot2 application environment:
-
-需要 Python 3.10 或更新版本。在 NoneBot2 应用的 Python 环境中安装本仓库：
-
-~~~powershell
-python -m venv .venv
-./.venv/Scripts/python.exe -m pip install -e .
-~~~
-
-~~~bash
-python -m venv .venv
-.venv/bin/python -m pip install -e .
-~~~
-
-## Configure / 配置
-
-Copy config.example.txt to config.txt, then fill in the Drrr username, tripcode, and room ID. The adapter reads config.txt relative to the process working directory by default. Set NoneBot's drrr_config_path setting to use another path.
-
-将 config.example.txt 复制为 config.txt，填写 Drrr 用户名、Tripcode 和房间 ID。默认从进程工作目录读取 config.txt；需要其他位置时，可通过 NoneBot 配置项 drrr_config_path 指定。
-
-| Key | Description | 含义 |
-| --- | --- | --- |
-| name | Drrr display name | Drrr 显示名 |
-| tc | Tripcode used by the Drrr account | 账号使用的 Tripcode |
-| avatar | Drrr avatar name | Drrr 头像名称 |
-| roomID | Target room ID | 目标房间 ID |
-| throttle | Minimum delay between queued room sends, in seconds | 房间发送队列的最小间隔，单位秒 |
-| qps | Minimum delay between HTTP requests, in seconds | HTTP 请求的最小间隔，单位秒 |
-| keepalive_interval | Public-room idle keepalive interval; 0 disables it | 公屏静默保活间隔；设为 0 关闭 |
-| admin_tc | Comma-separated tripcodes allowed to use /stop | 可使用 /stop 的 Tripcode，逗号分隔 |
-
-The generated cookies/, runtime logs/, local config.txt, and virtual environments are ignored by Git. Do not commit account credentials or session cookies.
-
-Git 会忽略自动生成的 cookies/、运行时 logs/、本地 config.txt 和虚拟环境。不要提交账号凭据或会话 Cookie。
-
-## Register the adapter / 注册适配器
-
-Register Adapter in your NoneBot2 application, then load your own plugins:
-
-在 NoneBot2 应用中注册 Adapter，然后加载你自己的插件：
-
-~~~python
+```python
 import nonebot
-from nonebot.adapters.drrr import Adapter
+from nonebot import on_command
+from nonebot.adapters.drrr import Adapter, Bot, MessageEvent
 
 nonebot.init(driver="~fastapi")
-driver = nonebot.get_driver()
-driver.register_adapter(Adapter)
-nonebot.load_plugins("plugins")
-nonebot.run()
-~~~
-
-Example matcher / 插件 matcher 示例：
-
-~~~python
-from nonebot import on_command
-from nonebot.adapters.drrr import Bot, DrrrMessageEvent
+nonebot.get_driver().register_adapter(Adapter)
 
 ping = on_command("nbping")
 
 
 @ping.handle()
-async def handle_ping(bot: Bot, event: DrrrMessageEvent) -> None:
+async def reply(bot: Bot, event: MessageEvent):
     await bot.send(event, "pong")
-~~~
 
-## Repository layout / 目录结构
 
-~~~text
-nonebot/adapters/drrr/   Adapter and event models / 适配器与事件模型
-bot.py                   Drrr client lifecycle and outbound actions / 客户端生命周期与出站操作
-core/                    Configuration, parser, rate limits / 配置、解析、限速
-models/                  Drrr message, user, room models / 消息、用户、房间模型
-net/session.py           Authenticated HTTP session / 登录态 HTTP 会话
-sio/client.py            Engine.IO / Socket.IO client / Socket.IO 客户端
-tests/                   Adapter API tests / 适配器 API 测试
-API_COVERAGE.md          HTTP, Socket.IO, and event coverage / 接口覆盖表
-config.example.txt       Local configuration template / 本地配置模板
-~~~
+if __name__ == "__main__":
+    nonebot.run()
+```
 
-## Test / 测试
+运行 `python app.py`，等到账号出现在房间里。用另一个账号发送 `/nbping` 或 `@MyBot /nbping`，应收到公聊 `pong`。私信发送同一命令，应只在私信中收到回复。请勿用机器人的账号测试自己，适配器会过滤自己的发言。
 
-Run the repository's local adapter tests:
+## 消息和事件
 
-运行仓库内的适配器测试：
+| 任务 | 用法 |
+| --- | --- |
+| 按来源回复 | `await bot.send(event, "收到")` |
+| 私信当前发言者 | `await bot.send(event, "仅你可见", private=True)` |
+| 公开小字 | `await bot.whisper("轻言轻语")`，仍然全房可见 |
+| 动作消息 | `await bot.me("挥了挥手")`，使用 `/me` |
+| 提及成员 | `await bot.mention(event.get_user_id(), "轮到你了")` |
+| 读取房间 | `bot.room.name`、`bot.room.users`、`bot.room.host_id`、`bot.room.music_np` |
+| 区分来信 | `event.is_private`、`event.is_tome()`、`event.get_session_id()` |
 
-~~~powershell
-./.venv/Scripts/python.exe -m unittest discover -s tests
-~~~
+`MessageEvent.get_message()` 会去掉开头对机器人的称呼，方便命令匹配。`event.original_message` 保留原始消息段，`event.message_text` 是收到的正文，`event.raw` 是服务端数据。URL 是独立的消息段，`get_plaintext()` 只取文本。
 
-~~~bash
-.venv/bin/python -m unittest discover -s tests
-~~~
+```python
+from nonebot.adapters.drrr import Message, MessageSegment
 
-These tests check adapter routing and protocol behavior locally; they do not exercise every room operation against a live Drrr room.
 
-这些测试在本地检查适配器路由和协议行为，不会在真实 Drrr 房间逐一调用所有房间操作。
+async def share_help(bot: Bot, event: MessageEvent):
+    link = Message("使用说明") + MessageSegment.url("https://nonebot.dev/")
+    await bot.send(event, link)
+```
+
+监听进房事件时可以直接从 `bot.room` 读取更新后的成员表。下面的代码放在应用初始化之后、`nonebot.run()` 之前。
+
+```python
+from nonebot import on_notice
+from nonebot.adapters.drrr import NoticeEvent
+
+changes = on_notice()
+
+
+@changes.handle()
+async def on_join(bot: Bot, event: NoticeEvent):
+    if event.get_event_name() == "join":
+        print(bot.room.name, event.get_user_id(), len(bot.room.users))
+```
+
+收发消息、管理房间、点歌、切歌和原始 Socket.IO 调用详见 [35 个动作及事件分类](API_COVERAGE.md)。原始事件可能包含私信和历史消息，请勿公开记录载荷，也不要和普通消息监听器重复处理同一条命令。
+
+## 架构
+
+```mermaid
+flowchart TB
+    Driver["NoneBot 驱动"] -->|启动与关闭| Adapter
+    subgraph Adapter["Drrr 适配器 · 每个账号一个 Bot"]
+        Session["HTTP 会话"] -->|登录与房间快照| State["房间状态与成员表"]
+        Socket["Socket.IO"] -->|补发与实时消息| Parser["解析、过滤与去重"]
+        Parser --> State
+        State -->|消息与通知| Bot
+        Socket -.->|可选原始事件| Bot
+        Bot -->|call_api| Actions["校验、分段与限速"]
+        Actions --> Session
+        Actions --> Socket
+    end
+    Drrr["drrr.com"] <--> Session
+    Drrr <--> Socket
+    Bot -->|Event| Plugin["NoneBot 插件"]
+    Plugin -->|send / API| Bot
+```
+
+- **接收**　连接完成后，Bot 才注册到 NoneBot。重连时先处理补发，再处理缓冲中的新消息。按消息 ID 去重，过滤入房前的历史。
+- **分发**　按顺序维护房间状态，独立调度插件处理。等待下一条回复的插件不会阻塞后续消息。
+- **发送**　普通文本按 140 个字符分段。每段私信都带收件人，链接只附在最后一段。发送接口会等待服务端 HTTP 响应，网络结果不明确时不会自动重发。
+
+## 配置与迁移
+
+| `DRRR_BOTS` 中的字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `name` | 必填 | Drrr 昵称，同时作为 NoneBot 的 `bot.self_id`。平台分配的用户 ID 见 `bot.own_user` |
+| `room_id` | 必填 | 单个房间的 ID 或链接 |
+| `tripcode` | 空字符串 | 登录时使用的 Tripcode 输入 |
+| `request_interval` | `0.5` | 同一账号两次 HTTP 请求的最短间隔，单位为秒 |
+| `throttle` | `1.5` | 房间表单的最短发送间隔，单位为秒 |
+| `cookie_dir` | `cookies` | 账号会话目录，相对路径从进程工作目录计算 |
+| `raw_events` | `true` | 通过 `on_metaevent` 额外分发 `DrrrSocketEvent` |
+| `keepalive_interval` | `0` | 关闭空闲发言。正整数表示秒数，启用后会在房间公开发言 |
+| `keepalive_message` | `keep` | 空闲时用小字发送的 `/me` 动作正文 |
+
+**从 0.1 迁移**　旧的 `config.txt` 需要显式设置 `DRRR_CONFIG_PATH=config.txt`，与 `DRRR_BOTS` 二选一。[兼容配置](config.example.txt) 只读取 `name`、`tc`、`roomID`、`qps`、`throttle`、`keepalive_interval`。`qps` 在此处沿用旧语义，表示间隔秒数。原先的顶层包已移入 `nonebot.adapters.drrr`。默认发普通文本，动作消息请调用 `bot.me()`。
+
+**排查连接**　未配置账号时，驱动只会给出警告。若账号已在另一间房，适配器会停止连接，避免在错误房间发言。收到踢出、封禁或明确离房事件后也会停止自动重连。
+
+## 本地验证
+
+```sh
+python -m pip install -e ".[test]"
+python -m unittest discover -s tests -v
+```
+
+[集成测试](tests/test_application.py) 用两个本机连接跑通 WebSocket 收帧、NoneBot 命令匹配和 HTTP 回复。它检查公聊、私信、小字、动作、临时改名和恢复、音乐分享及切歌表单。[接口测试](tests/test_adapter_api.py) 核对表单、私信和异常。[房间测试](tests/test_room.py) 检查成员变更、断线恢复和离房。[WebSocket 测试](tests/test_socket.py) 和 [HTTP 测试](tests/test_http.py) 只连接本机临时服务，验证握手、重连游标、心跳、回执和中文表单编码。测试不登录网站，不会更改真实房间。线上可用性取决于 Drrr 当前协议、账号权限和房间设置。

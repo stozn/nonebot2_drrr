@@ -69,7 +69,7 @@ class BannedUser:
     icon: str = ""
 
     @classmethod
-    def from_user(cls, user: User) -> "BannedUser":
+    def from_user(cls, user: User) -> BannedUser:
         return cls(id=user.id, name=user.name, tc=user.tc, icon=user.icon)
 
 

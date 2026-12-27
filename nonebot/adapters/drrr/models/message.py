@@ -29,24 +29,17 @@ class Message:
     content: str = ""
     sender: User | None = None
     is_me: bool = False
-    to: User | None = None
+    to: User | str | None = None
     mentions: tuple[str, ...] = field(default=(), kw_only=True)
     loudness: int | None = field(default=None, kw_only=True)
 
-    @property
-    def message(self) -> str:
-        """兼容旧模块中的 ``msg.message`` 访问方式。"""
-        return self.content
-
-    @property
-    def user(self) -> User | None:
-        """兼容旧模块中的 ``msg.user`` 访问方式。"""
-        return self.sender
+    raw: dict = field(default_factory=dict, kw_only=True, repr=False)
 
 
 @dataclass(slots=True)
 class RoomEvent(Message):
     """官网歌单、游戏、敲门与内容管理事件。"""
+
     playlist: dict = field(default_factory=dict)
     music: dict = field(default_factory=dict)
     key: str = ""
@@ -121,20 +114,6 @@ class MusicMessage(Message):
     thumbnail_url: str = ""
     music: dict = field(default_factory=dict)
 
-    @property
-    def music_name(self) -> str:
-        """兼容旧模块访问方式。"""
-        return self.name
-
-    @property
-    def music_url(self) -> str:
-        """兼容旧模块访问方式。"""
-        return self.play_url
-
-    @property
-    def url(self) -> str:
-        return self.share_url
-
 
 @dataclass(slots=True)
 class MeMessage(Message):
@@ -151,14 +130,6 @@ class KickMessage(Message):
     type: MessageType = MessageType.KICK
     target: User | str | None = None
 
-    @property
-    def to(self) -> User | str | None:  # type: ignore[override]
-        return self.target
-
-    @to.setter
-    def to(self, value: User | str | None) -> None:
-        self.target = value
-
 
 @dataclass(slots=True)
 class BanMessage(Message):
@@ -167,14 +138,6 @@ class BanMessage(Message):
     type: MessageType = MessageType.BAN
     target: User | str | None = None
 
-    @property
-    def to(self) -> User | str | None:  # type: ignore[override]
-        return self.target
-
-    @to.setter
-    def to(self, value: User | str | None) -> None:
-        self.target = value
-
 
 @dataclass(slots=True)
 class UnbanMessage(Message):
@@ -182,14 +145,6 @@ class UnbanMessage(Message):
 
     type: MessageType = MessageType.UNBAN
     target: User | str | None = None
-
-    @property
-    def to(self) -> User | str | None:  # type: ignore[override]
-        return self.target
-
-    @to.setter
-    def to(self, value: User | str | None) -> None:
-        self.target = value
 
 
 @dataclass(slots=True)
@@ -252,7 +207,7 @@ class ErrorMessage(Message):
 class UnknownMessage(Message):
     """Message payload using a server type not known to this client version."""
 
-    type: MessageType | str = "unknown"
+    type: MessageType = MessageType.UNKNOWN
     raw_type: str = ""
     payload: dict = field(default_factory=dict)
 

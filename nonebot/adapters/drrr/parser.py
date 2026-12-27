@@ -6,8 +6,7 @@ import logging
 import math
 from typing import Any
 
-from core.logger import get_logger
-from models import (
+from .models import (
     AsyncResponse,
     BanMessage,
     DirectMessage,
@@ -23,15 +22,15 @@ from models import (
     NewDescMessage,
     NewHostMessage,
     RoomProfileMessage,
-    UserProfileMessage,
     SystemMessage,
     UnbanMessage,
     UnknownMessage,
     URLMessage,
+    UserProfileMessage,
 )
-from models.room import Room
-from models.message import RoomEvent
-from models.user import User, as_flag
+from .models.message import RoomEvent
+from .models.room import Room
+from .models.user import User, as_flag
 
 
 def _ids(value) -> tuple[str, ...]:
@@ -39,14 +38,18 @@ def _ids(value) -> tuple[str, ...]:
         value = value.split(",")
     elif not isinstance(value, (list, tuple)):
         value = [value]
-    return tuple(str(uid) for uid in value if isinstance(uid, (int, str)) and str(uid))
+    return tuple(
+        str(uid)
+        for uid in value
+        if isinstance(uid, (int, str)) and not isinstance(uid, bool) and str(uid)
+    )
 
 
 class Parser:
     """将 talk JSON 对象转换为类型化消息模型。"""
 
     def __init__(self, logger: logging.Logger | None = None) -> None:
-        self.logger = logger or get_logger("parser")
+        self.logger = logger or logging.getLogger(__name__)
 
     # ------------------------------------------------------------------
     # 用户解析
@@ -64,8 +67,16 @@ class Parser:
     def talk_to_message(self, data: dict[str, Any], room: Room) -> Message | None:
         """解析单个 talk 对象；未知服务端类型保留为 UnknownMessage。"""
         msg = self._parse_talk(data, room)
-        if msg and msg.type in (MessageType.MESSAGE, MessageType.ME, MessageType.DM,
-                                MessageType.DM_URL, MessageType.URL, MessageType.JOIN):
+        if msg is not None:
+            msg.raw = dict(data)
+        if msg and msg.type in (
+            MessageType.MESSAGE,
+            MessageType.ME,
+            MessageType.DM,
+            MessageType.DM_URL,
+            MessageType.URL,
+            MessageType.JOIN,
+        ):
             msg.is_me = as_flag(data.get("is_me"))
             msg.mentions = _ids(data.get("mention"))
             if str(data.get("loudness")).isdecimal():
@@ -78,7 +89,7 @@ class Parser:
         msg_time = float(data.get("time") or 0.0)
         if not math.isfinite(msg_time):
             return None
-        sender = self._resolve_user(room, data.get("from"))
+        sender = self._resolve_user(room, data.get("from"), placeholder=True)
 
         # 兜底：from 不在房间用户表时以独立用户对象重建（join 等消息自带完整用户）
         behavior = {"join": JoinMessage, "leave": LeaveMessage, "new-host": NewHostMessage}
@@ -86,50 +97,70 @@ class Parser:
             user = self._resolve_user(room, data.get("user"), placeholder=True) or sender
             return behavior[msg_type](id=msg_id, time=msg_time, sender=user)
 
-        if msg_type in ("playlist", "playlist-add", "knock", "roll", "player", "alive",
-                        "game_default", "censor"):
+        if msg_type in (
+            "playlist",
+            "playlist-add",
+            "knock",
+            "roll",
+            "player",
+            "alive",
+            "game_default",
+            "censor",
+        ):
             target = data.get("to")
             key = data.get("key", "") if msg_type == "game_default" else msg_type
             return RoomEvent(
-                id=msg_id, time=msg_time, type=MessageType(msg_type), sender=sender,
+                id=msg_id,
+                time=msg_time,
+                type=MessageType(msg_type),
+                sender=sender,
                 to=self._resolve_user(room, target, placeholder=True),
-                playlist=data.get("playlist") or {}, music=data.get("music") or {},
-                key=key, value=data.get("value") if msg_type == "game_default" else data.get(key),
+                playlist=data.get("playlist") or {},
+                music=data.get("music") or {},
+                key=key,
+                value=data.get("value") if msg_type == "game_default" else data.get(key),
                 user_ids=_ids(data.get("user_ids")),
                 content=data.get("message") or "",
             )
 
-        if msg_type == MessageType.MESSAGE.value:
-            content = data.get("message", "")
+        if msg_type in ("message", "dm", "url", "dm_url", "me"):
+            content = str(data.get("message") or "")
+            if msg_type == "me":
+                content = str(data.get("content") or content)
             url = data.get("url")
             to_data = data.get("to")
             receiver = self._resolve_user(room, to_data, placeholder=True)
-            if url and (receiver or data.get("secret")):
+            private = bool(receiver or as_flag(data.get("secret")) or msg_type in ("dm", "dm_url"))
+            if url and private:
                 return DirectURLMessage(
-                    id=msg_id, time=msg_time, sender=sender, content=content,
-                    to=receiver, receiver=receiver, url=url,
+                    id=msg_id,
+                    time=msg_time,
+                    sender=sender,
+                    content=content,
+                    to=receiver,
+                    receiver=receiver,
+                    url=url,
                 )
             if url:
-                return URLMessage(
-                    id=msg_id, time=msg_time, sender=sender, content=content, url=url
-                )
-            if receiver or data.get("secret"):
+                return URLMessage(id=msg_id, time=msg_time, sender=sender, content=content, url=url)
+            if private:
                 return DirectMessage(
-                    id=msg_id, time=msg_time, sender=sender, content=content,
-                    to=receiver, receiver=receiver,
+                    id=msg_id,
+                    time=msg_time,
+                    sender=sender,
+                    content=content,
+                    to=receiver,
+                    receiver=receiver,
                 )
-            return Message(id=msg_id, time=msg_time, sender=sender, content=content)
-
-        if msg_type == MessageType.ME.value:
-            return MeMessage(
-                id=msg_id, time=msg_time, sender=sender,
-                content=data.get("content", ""),
-            )
+            cls = MeMessage if msg_type == "me" else Message
+            return cls(id=msg_id, time=msg_time, sender=sender, content=content)
 
         if msg_type == MessageType.MUSIC.value:
             music = data.get("music") or {}
             return MusicMessage(
-                id=msg_id, time=msg_time, sender=sender,
+                id=msg_id,
+                time=msg_time,
+                sender=sender,
                 name=music.get("name", ""),
                 play_url=music.get("playURL", ""),
                 share_url=music.get("shareURL", ""),
@@ -142,32 +173,44 @@ class Parser:
         if msg_type in moderation:
             target = self._resolve_target(data.get("to"), room)
             return moderation[msg_type](
-                id=msg_id, time=msg_time, content=data.get("message", ""),
-                sender=sender, target=target, to=target,
+                id=msg_id,
+                time=msg_time,
+                content=data.get("message", ""),
+                sender=sender,
+                target=target,
+                to=target,
             )
 
         if msg_type == MessageType.SYSTEM.value:
             return SystemMessage(
-                id=msg_id, time=msg_time, content=data.get("message", ""),
+                id=msg_id,
+                time=msg_time,
+                content=data.get("message", ""),
                 reason=data.get("reason", ""),
             )
 
         if msg_type == MessageType.ROOM_PROFILE.value:
             return RoomProfileMessage(
-                id=msg_id, time=msg_time,
-                sender=sender, profile=data.get("profile") or {},
+                id=msg_id,
+                time=msg_time,
+                sender=sender,
+                profile=data.get("profile") or {},
             )
 
         if msg_type == MessageType.NEW_DESCRIPTION.value:
             return NewDescMessage(
-                id=msg_id, time=msg_time, sender=sender,
+                id=msg_id,
+                time=msg_time,
+                sender=sender,
                 description=data.get("description", ""),
             )
 
         if msg_type == MessageType.ASYNC_RESPONSE.value:
             to_data = data.get("to")
             return AsyncResponse(
-                id=msg_id, time=msg_time, sender=sender,
+                id=msg_id,
+                time=msg_time,
+                sender=sender,
                 secret=data.get("secret", ""),
                 content=data.get("message", ""),
                 title=data.get("title", ""),
@@ -182,10 +225,13 @@ class Parser:
 
         if msg_type == "error":
             return ErrorMessage(
-                content=data.get("error", ""), reload=bool(data.get("reload", False))
+                id=msg_id,
+                time=msg_time,
+                content=data.get("error", ""),
+                reload=bool(data.get("reload", False)),
             )
 
-        self.logger.warning("未知消息类型: %s", msg_type)
+        self.logger.debug("未知消息类型: %s", msg_type)
         return UnknownMessage(
             id=msg_id,
             time=msg_time,
@@ -195,9 +241,7 @@ class Parser:
             payload=dict(data),
         )
 
-    def _resolve_target(
-        self, to_data: Any, room: Room
-    ) -> User | str | None:
+    def _resolve_target(self, to_data: Any, room: Room) -> User | str | None:
         """解析踢人/封禁的目标：优先返回房间内用户对象，否则返回 id。"""
         if not isinstance(to_data, dict):
             return str(to_data) if to_data is not None else None

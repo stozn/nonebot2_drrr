@@ -5,14 +5,12 @@ from __future__ import annotations
 import asyncio
 import time
 
-from core.logger import get_logger
-
 
 class RateLimiter:
     """令牌式间隔限速器。
 
     保证两次调用之间至少间隔 ``interval`` 秒。
-    线程安全：内部使用 asyncio.Lock。
+    仅在同一个 asyncio 事件循环中使用。
     """
 
     def __init__(self, interval: float = 0.0) -> None:
@@ -33,7 +31,7 @@ class RateLimiter:
 class Deduplicator:
     """消息 ID 去重器。
 
-    服务器可能重复返回同一消息（轮询/Socket.IO 双通道、重连补发）。
+    服务端在重连补发时可能重复返回同一消息。
     维护一个定长集合，超限时裁剪保留最近一半。
 
     Attributes:
@@ -44,19 +42,17 @@ class Deduplicator:
     def __init__(self, max_size: int = 2000, trim_size: int = 1000) -> None:
         self.max_size = max_size
         self.trim_size = trim_size
-        self._seen: dict[int | str, None] = {}
-        self._logger = get_logger("limits")
+        self._seen: dict[str, None] = {}
 
     def seen(self, msg_id: int | str) -> bool:
         """是否已处理过该消息 ID。"""
-        return msg_id in self._seen
+        return str(msg_id) in self._seen
 
     def mark(self, msg_id: int | str) -> None:
         """标记消息 ID 为已处理，必要时裁剪集合。"""
-        self._seen[msg_id] = None
+        self._seen[str(msg_id)] = None
         if len(self._seen) > self.max_size:
-            trimmed = dict.fromkeys(list(self._seen)[-self.trim_size:])
-            self._logger.debug("去重集合超限，裁剪 %d -> %d", len(self._seen), len(trimmed))
+            trimmed = dict.fromkeys(list(self._seen)[-self.trim_size :])
             self._seen = trimmed
 
     def check_and_mark(self, msg_id: int | str) -> bool:

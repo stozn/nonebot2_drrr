@@ -2,119 +2,134 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
-from nonebot.adapters import Bot as BaseBot
+from nonebot.log import logger
 from nonebot.message import handle_event
 
+from nonebot.adapters import Bot as BaseBot
+from nonebot.adapters import Event as BaseEvent
+from nonebot.adapters import Message as BaseMessage
+from nonebot.adapters import MessageSegment as BaseSegment
+
+from .client import BotClient
 from .event import DrrrEvent, DrrrMessageEvent
 from .message import Message, MessageSegment
+from .models import Room, User
 
 if TYPE_CHECKING:
     from .adapter import Adapter
 
 
 class Bot(BaseBot):
-    """NoneBot Bot facade backed by the existing Drrr client."""
+    """One account and its currently connected Drrr room."""
 
-    def __init__(self, adapter: "Adapter", self_id: str):
-        super().__init__(adapter, self_id)
-        self.adapter: Adapter = adapter
+    def __init__(self, adapter: Adapter, client: BotClient):
+        super().__init__(adapter, client.name)
+        self.client = client
+        self._events: set[asyncio.Task[None]] = set()
+
+    def _publish(self, event: DrrrEvent) -> None:
+        # Matchers can wait for a subsequent event. Never await them while
+        # holding the room state lock or processing a socket acknowledgement.
+        task = asyncio.create_task(self.handle_event(event), name=f"drrr:{self.self_id}:event")
+        self._events.add(task)
+        task.add_done_callback(self._event_done)
+
+    def _event_done(self, task: asyncio.Task[None]) -> None:
+        self._events.discard(task)
+        if not task.cancelled() and (exc := task.exception()):
+            logger.opt(exception=exc).error("Drrr event delivery failed for {}", self.self_id)
+
+    async def _close_events(self, *, graceful: bool) -> None:
+        pending = self._events.copy()
+        if graceful and pending:
+            _, pending = await asyncio.wait(pending, timeout=2)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     @property
-    def client(self):
-        if self.adapter.client is None:
-            raise RuntimeError("Drrr client has not started")
-        return self.adapter.client
-
-    @property
-    def room(self):
+    def room(self) -> Room:
         return self.client.room
 
     @property
-    def own_user(self):
+    def own_user(self) -> User | None:
         return self.client.own_user
 
-    @property
-    def admins(self) -> list[str]:
-        return self.client.admins
-
     async def handle_event(self, event: DrrrEvent) -> None:
-        """Dispatch a normalized Drrr event through NoneBot matchers."""
         await handle_event(self, event)
 
     async def send(
         self,
-        event: DrrrEvent,
-        message: str | Message | MessageSegment,
+        event: BaseEvent,
+        message: str | BaseMessage | BaseSegment,
         **kwargs: Any,
     ) -> Any:
-        """Send a public reply, a direct reply, or a URL message."""
-        text, url = self._message_parts(message)
+        """Reply in the original conversation. Never fall back from a DM to public."""
+        if not isinstance(event, DrrrEvent):
+            raise TypeError("Expected a Drrr event")
+        if event.self_id and event.self_id != self.self_id:
+            raise ValueError("Event belongs to another bot")
+        if event.room_id != self.client.room_id:
+            raise ValueError("Event belongs to another room")
+        direct = isinstance(event, DrrrMessageEvent) and event.is_private
+        to = kwargs.get("to")
+        private = kwargs.get("private", False)
+        if not isinstance(private, bool):
+            raise TypeError("private must be boolean")
+        if to is None and (direct or private):
+            to = event.get_user_id()
+        if to is not None and (type(to) not in (int, str) or not str(to).strip()):
+            raise ValueError("Missing private recipient")
+        text, url, mention = self._message_parts(message)
         if not text and not url:
             return None
-
-        direct_to = kwargs.get("to")
-        if direct_to is None and isinstance(event, DrrrMessageEvent):
-            raw = event.raw_message
-            if getattr(raw, "type", None) in ("dm", "dm_url") or getattr(
-                getattr(raw, "type", None), "value", None
-            ) in ("dm", "dm_url"):
-                sender = getattr(raw, "sender", None)
-                direct_to = getattr(sender, "id", None)
-
-        if kwargs.get("private") and direct_to is None:
-            try:
-                direct_to = event.get_user_id()
-            except ValueError:
-                direct_to = None
-
-        if direct_to is not None:
-            if url:
-                return await self.call_api(
-                    "send_dm_url", to=str(direct_to), message=text, url=url
-                )
-            return await self.call_api(
-                "send_dm", to=str(direct_to), message=text
-            )
-
+        fields = {"message": text}
         if url:
-            return await self.call_api("send_url", message=text, url=url)
-        return await self.call_api(
-            "send_message", message=text, plain=bool(kwargs.get("plain", False))
-        )
+            fields["url"] = url
+        if to is not None:
+            return await self.call_api("send_dm_url" if url else "send_dm", to=str(to), **fields)
+        if mention:
+            fields["mention"] = mention
+        if not url:
+            return await self.call_api("send_message", plain=kwargs.get("plain", True), **fields)
+        return await self.call_api("send_url", **fields)
 
-    @staticmethod
     def _message_parts(
-        message: str | Message | MessageSegment,
-    ) -> tuple[str, str | None]:
+        self,
+        message: str | BaseMessage | BaseSegment,
+    ) -> tuple[str, str | None, str | None]:
         if isinstance(message, str):
-            return message, None
-        if isinstance(message, MessageSegment):
-            segments = [message]
-        elif isinstance(message, Message):
-            segments = list(message)
-        else:
-            raise TypeError(f"Unsupported Drrr message: {type(message)!r}")
-
+            return message, None, None
+        if not isinstance(message, (MessageSegment, Message)):
+            raise TypeError("Expected a Drrr message or string")
+        segments = [message] if isinstance(message, MessageSegment) else message
         text: list[str] = []
-        urls: list[str] = []
-        for segment in segments:
-            if segment.type == "url":
-                value = str(segment.data.get("url", ""))
-                if value:
-                    urls.append(value)
-            elif segment.type == "mention":
-                name = segment.data.get("name") or segment.data.get("user_id", "")
-                text.append("@" + str(name))
+        url = mention = None
+        for part in segments:
+            if part.type == "url":
+                if url is not None:
+                    raise ValueError("Drrr accepts one URL attachment per message")
+                url = part.data["url"]
+                if not url:
+                    raise ValueError("Empty URL attachment")
+            elif part.type == "mention":
+                uid = part.data["user_id"]
+                user = self.room.users.get(uid)
+                name = user.name if user else part.data.get("name") or uid
+                if not text and user:
+                    mention = uid
+                text.append(f"@{name} ")
+            elif part.type == "text":
+                text.append(str(part))
             else:
-                text.append(str(segment))
-        if len(urls) > 1:
-            text.extend(urls)
-            return "".join(text), None
-        return "".join(text), urls[0] if urls else None
+                raise ValueError(f"Unsupported message segment {part.type!r}")
+        return "".join(text), url, mention
 
-    async def send_message(self, message: str, *, plain: bool = False) -> Any:
+    async def send_message(self, message: str, *, plain: bool = True) -> Any:
         return await self.call_api("send_message", message=message, plain=plain)
 
     async def whisper(self, message: str) -> Any:
@@ -133,12 +148,10 @@ class Bot(BaseBot):
         return await self.call_api("send_url", message=message, url=url)
 
     async def send_direct_url(self, user_id: str, message: str, url: str) -> Any:
-        return await self.call_api(
-            "send_dm_url", to=user_id, message=message, url=url
-        )
+        return await self.call_api("send_dm_url", to=user_id, message=message, url=url)
 
-    async def music(self, name: str, url: str) -> Any:
-        return await self.call_api("music", name=name, url=url)
+    async def music(self, name: str, url: str, *, add_to_playlist: str | None = None) -> Any:
+        return await self.call_api("music", name=name, url=url, add_to_playlist=add_to_playlist)
 
     async def chown(self, user_id: str) -> Any:
         return await self.call_api("chown", receiver=user_id)
@@ -171,9 +184,7 @@ class Bot(BaseBot):
         return await self.call_api("toggle_knock_limit", enabled=enabled)
 
     async def set_game_state(self, user_id: str, key: str, enabled: bool) -> Any:
-        return await self.call_api(
-            "set_game_state", receiver=user_id, key=key, enabled=enabled
-        )
+        return await self.call_api("set_game_state", receiver=user_id, key=key, enabled=enabled)
 
     async def set_game_default(self, key: str, enabled: bool) -> Any:
         return await self.call_api("set_game_default", key=key, enabled=enabled)
@@ -188,9 +199,7 @@ class Bot(BaseBot):
         return await self.call_api("toggle_music_full_mode", enabled=enabled)
 
     async def hide_earlier_messages(self, *, confirmed: bool = False) -> Any:
-        return await self.call_api(
-            "hide_earlier_messages", confirmed=confirmed
-        )
+        return await self.call_api("hide_earlier_messages", confirmed=confirmed)
 
     def find_user(self, *, name: str | None = None, tc: str | None = None) -> str | None:
         return self.client.find_user(name=name, tc=tc)
@@ -201,9 +210,7 @@ class Bot(BaseBot):
     async def post(self, path: str, **kwargs: Any) -> Any:
         return await self.call_api("post", path=path, **kwargs)
 
-    async def post_legacy(
-        self, data: dict[str, Any], *, loudness: int | None = None
-    ) -> Any:
+    async def post_legacy(self, data: dict[str, Any], *, loudness: int | None = None) -> Any:
         return await self.call_api("post_legacy", data=data, loudness=loudness)
 
     async def get_lounge_legacy(self, *, timeout: float = 5) -> Any:

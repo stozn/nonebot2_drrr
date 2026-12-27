@@ -1,4 +1,4 @@
-"""类型枚举：消息类型与出站动作类型。"""
+"""类型枚举：房间消息与通知。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ class MessageType(str, Enum):
     """入站消息类型，对应 Socket.IO/JSON 中的 ``type`` 字段。
 
     使用 ``str`` 值以兼容服务器返回的字符串（如 ``"message"``），
-    ``auto()`` 生成的仅作为本地内部类型（如 dm/url/dm_url）。
+    dm、url 和 dm_url 根据消息属性派生。
     """
 
     # ---- 服务器 type 字段 ----
@@ -33,8 +33,9 @@ class MessageType(str, Enum):
     URL = "url"
     DM_URL = "dm_url"
 
-    # ---- 错误 ----
+    # ---- 错误、未知事件与其他房间通知 ----
     ERROR = "error"
+    UNKNOWN = "unknown"
     PLAYLIST = "playlist"
     PLAYLIST_ADD = "playlist-add"
     KNOCK = "knock"
@@ -43,26 +44,3 @@ class MessageType(str, Enum):
     ALIVE = "alive"
     GAME_DEFAULT = "game_default"
     CENSOR = "censor"
-
-
-class OutgoingType(str, Enum):
-    """出站动作类型，驱动发送循环组装 HTTP POST 数据。"""
-
-    MESSAGE = "message"
-    DM = "dm"
-    URL = "url"
-    DM_URL = "dm_url"
-    MUSIC = "music"
-    HANDOVER_HOST = "handover_host"
-    KICK = "kick"
-    BAN = "ban"
-    CHANGE_TITLE = "change_title"
-    CHANGE_DESCRIPTION = "change_description"
-    UNBAN = "unban"
-    LEAVE = "leave"
-    MUSIC_SKIP = "music_skip"
-    ROOM_LIMIT = "room_limit"
-    DJ_MODE = "dj_mode"
-    MUSIC_FULL_MODE = "music_full_mode"
-    LEGACY = "legacy"
-    KEEPALIVE = "keepalive"

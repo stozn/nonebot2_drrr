@@ -53,8 +53,7 @@ class Room:
 
     def __str__(self) -> str:
         return (
-            f"【{self.name}】{self.room_id} | {self.description} | "
-            f"{len(self.users)}/{self.limit}"
+            f"【{self.name}】{self.room_id} | {self.description} | {len(self.users)}/{self.limit}"
         )
 
     def is_host(self, user_id: str) -> bool:
@@ -105,6 +104,8 @@ class Room:
                 if key in data:
                     setattr(self, attr, as_flag(data[key]))
                     break
+        if isinstance(data.get("playlist"), dict):
+            self.playlist = dict(data["playlist"])
         if "np" in data:
             self.music_np = data["np"] if isinstance(data["np"], dict) else False
         if isinstance(data.get("policy"), dict):

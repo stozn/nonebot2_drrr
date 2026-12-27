@@ -1,0 +1,2 @@
+include .env.example config.example.txt README.en.md API_COVERAGE.md requirements.txt
+recursive-include tests *.py
