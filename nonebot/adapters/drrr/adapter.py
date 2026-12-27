@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from functools import partial
 from typing import Any
 
-from curl_cffi.requests.exceptions import RequestException
-from nonebot.drivers import Driver
+from nonebot.drivers import Driver, HTTPClientMixin, WebSocketClientMixin
 from nonebot.exception import NetworkError
-from nonebot.log import LoguruHandler, logger
 
 from nonebot.adapters import Adapter as BaseAdapter
 from nonebot.adapters import Bot as BaseBot
@@ -22,6 +19,7 @@ from .client import BotClient
 from .config import AdapterConfig, BotConfig
 from .event import DrrrEvent, DrrrSocketEvent
 from .http import RoomUnavailable
+from .log import log
 from .models import Message as Talk
 from .socket import NamespaceRejected
 
@@ -33,13 +31,16 @@ class Adapter(BaseAdapter):
 
     def __init__(self, driver: Driver, *, settings: AdapterConfig | None = None, **kwargs: Any):
         super().__init__(driver, **kwargs)
-        # Bridge only this adapter's HTTP, Socket.IO and room logs. Leave the
-        # application's root logger and any explicit package handler alone.
-        package_log = logging.getLogger(__package__)
-        if not package_log.handlers:
-            package_log.addHandler(LoguruHandler())
-            package_log.setLevel(logging.INFO)
-            package_log.propagate = False
+        missing = []
+        if not isinstance(driver, HTTPClientMixin):
+            missing.append("HTTPClientMixin")
+        if not isinstance(driver, WebSocketClientMixin):
+            missing.append("WebSocketClientMixin")
+        if missing:
+            raise RuntimeError(
+                f"Drrr requires {', '.join(missing)}. Install aiohttp and "
+                "use DRIVER=~aiohttp or DRIVER=~fastapi+~aiohttp."
+            )
         self.settings = settings or AdapterConfig.from_nonebot()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._stopping = False
@@ -52,7 +53,7 @@ class Adapter(BaseAdapter):
         self._stopping = False
         accounts = self.settings.accounts()
         if not accounts:
-            logger.warning("Drrr has no accounts. Configure DRRR_BOTS or DRRR_CONFIG_PATH.")
+            log("WARNING", "No accounts. Configure DRRR_BOTS or DRRR_CONFIG_PATH.")
         for account in accounts:
             self._tasks[account.name] = asyncio.create_task(
                 self._run(account), name=f"drrr:{account.name}"
@@ -74,28 +75,29 @@ class Adapter(BaseAdapter):
             started = time.monotonic()
             try:
                 await self._connect(account)
-                logger.info("Drrr {} stopped in room {}", account.name, account.room_id)
+                log("INFO", "%s stopped in room %s", account.name, account.room_id)
                 return
             except (RoomUnavailable, NamespaceRejected) as exc:
-                logger.warning("Drrr room {} unavailable ({})", account.room_id, exc)
+                log("WARNING", "Room %s unavailable (%s)", account.room_id, exc)
                 return
-            except (NetworkError, RequestException, OSError, asyncio.TimeoutError) as exc:
+            except (TimeoutError, NetworkError, OSError) as exc:
                 if time.monotonic() - started > 300:
                     delay = 3
-                logger.warning(
-                    "Drrr {} lost connection ({}), retrying in {}s",
+                log(
+                    "WARNING",
+                    "%s lost connection (%s), retrying in %ss",
                     account.name,
                     type(exc).__name__,
                     delay,
                 )
                 await asyncio.sleep(delay)
                 delay = min(60, delay * 2)
-            except Exception:
-                logger.exception("Drrr client {} stopped unexpectedly", account.name)
+            except Exception as exc:
+                log("ERROR", "Client %s stopped unexpectedly", account.name, exception=exc)
                 return
 
     async def _connect(self, account: BotConfig) -> None:
-        client = BotClient(account)
+        client = BotClient(account, self)
         bot = Bot(self, client)
         client.connection_handler = partial(self._connection_changed, bot)
         client.message_handler = partial(self._dispatch_message, bot)
@@ -145,5 +147,5 @@ class Adapter(BaseAdapter):
             raise NetworkError("Drrr", "This bot is offline")
         try:
             return await actions.call(bot.client, api, data)
-        except (RequestException, ConnectionError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, ConnectionError) as exc:
             raise NetworkError("Drrr", f"{api} failed ({type(exc).__name__})") from exc

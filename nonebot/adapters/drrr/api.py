@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
+from nonebot.drivers import Response
 from nonebot.exception import ApiNotAvailable
 
 from .client import BotClient
+from .http import response_text
 
 CHAR_LIMIT = 140
 _CHAT = {"send_message", "send_dm", "send_url", "send_dm_url", "whisper", "mention", "me"}
@@ -144,15 +147,15 @@ def _action(client: BotClient, api: str, data: dict) -> dict:
     raise ApiNotAvailable("Drrr", api)
 
 
-def _response(response: Any) -> dict:
+def _response(response: Response) -> dict:
     try:
-        body = response.json()
+        body = json.loads(response.content or "")
     except (TypeError, ValueError):
-        body = response.text
+        body = response_text(response)
     return {
         "status_code": response.status_code,
         "ok": 200 <= response.status_code < 300,
-        "url": str(response.url),
+        "url": str(response.request.url) if response.request else "",
         "data": body,
     }
 
@@ -215,7 +218,7 @@ async def call(client: BotClient, api: str, data: dict[str, Any]) -> Any:
             event,
             payload,
             set(expected),
-            timeout=float(data.get("timeout", 10)),
+            response_timeout=float(data.get("timeout", 10)),
             predicate=predicate,
         )
         return {"event": name, "data": body}

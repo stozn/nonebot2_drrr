@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import logging
 import math
 from typing import Any
 
+from .log import log
 from .models import (
     AsyncResponse,
     BanMessage,
@@ -47,9 +47,6 @@ def _ids(value) -> tuple[str, ...]:
 
 class Parser:
     """将 talk JSON 对象转换为类型化消息模型。"""
-
-    def __init__(self, logger: logging.Logger | None = None) -> None:
-        self.logger = logger or logging.getLogger(__name__)
 
     # ------------------------------------------------------------------
     # 用户解析
@@ -231,7 +228,7 @@ class Parser:
                 reload=bool(data.get("reload", False)),
             )
 
-        self.logger.debug("未知消息类型: %s", msg_type)
+        log("DEBUG", "未知消息类型: %s", msg_type)
         return UnknownMessage(
             id=msg_id,
             time=msg_time,

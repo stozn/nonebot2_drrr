@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import math
 import random
 from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import AsyncExitStack
 from typing import Any
 
-from curl_cffi import CurlError
-from curl_cffi.requests import AsyncSession, AsyncWebSocket
-from nonebot.exception import NetworkError
+from nonebot.drivers import Timeout, WebSocket
+from nonebot.exception import NetworkError, WebSocketClosed
+
+from .http import HttpSession
+from .log import log
 
 WS_URL = "wss://drrr.com/conn/"
 
@@ -26,7 +28,7 @@ class SocketIOClient:
 
     def __init__(
         self,
-        session: AsyncSession,
+        session: HttpSession,
         *,
         on_connect: Callable[[], None],
         on_disconnect: Callable[[], Awaitable[None]],
@@ -38,9 +40,8 @@ class SocketIOClient:
         self.on_connect = on_connect
         self.on_disconnect = on_disconnect
         self.on_event = on_event
-        self.logger = logging.getLogger(__name__)
         self.last_time: float = 0.0
-        self._ws: AsyncWebSocket | None = None
+        self._ws: WebSocket | None = None
         self._ready = False
         self._closed = asyncio.Event()
         self._runner: asyncio.Task | None = None
@@ -67,8 +68,9 @@ class SocketIOClient:
             if not ws or ws is not self._ws or ws.closed or self._closed.is_set():
                 raise NetworkError("Drrr", "Socket.IO disconnected")
             try:
-                await ws.send_str(packet, timeout=10)
-            except (CurlError, OSError, asyncio.TimeoutError) as exc:
+                async with asyncio.timeout(10):
+                    await ws.send_text(packet)
+            except Exception as exc:
                 raise NetworkError("Drrr", "Socket.IO send failed") from exc
 
     async def send_event(self, event: str, data: Any = None) -> None:
@@ -90,8 +92,8 @@ class SocketIOClient:
                         raise
                 except NamespaceRejected:
                     raise
-                except (CurlError, OSError, NetworkError, asyncio.TimeoutError, ValueError) as exc:
-                    self.logger.warning("Drrr socket closed (%s), reconnecting", type(exc).__name__)
+                except (TimeoutError, WebSocketClosed, OSError, NetworkError, ValueError) as exc:
+                    log("WARNING", "Drrr socket closed (%s), reconnecting", type(exc).__name__)
                 finally:
                     self._connection = None
                 if self._closed.is_set():
@@ -99,17 +101,27 @@ class SocketIOClient:
                 delay = self._retry_delay
                 try:
                     await asyncio.wait_for(self._closed.wait(), timeout=delay)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     self._retry_delay = min(60, 2 * delay + random.random())
         finally:
             self._runner = None
             self.close()
 
     async def _connect_once(self) -> None:
-        params: dict[str, object] = {"EIO": "4", "transport": "websocket", "version": "4.1"}
-        async with self.session.ws_connect(
-            self.url, params=params, allow_redirects=False, timeout=15
-        ) as ws:
+        request = self.session.prepare(
+            "GET",
+            self.url,
+            params={"EIO": "4", "transport": "websocket", "version": "4.1"},
+            timeout=Timeout(connect=15, read=None, close=5),
+            ping_interval=25,
+        )
+        async with AsyncExitStack() as stack:
+            try:
+                # Some drivers apply the WebSocket timeout only to reads.
+                async with asyncio.timeout(15):
+                    ws = await stack.enter_async_context(self.session.adapter.websocket(request))
+            except Exception as exc:
+                raise NetworkError("Drrr", f"WebSocket open failed ({type(exc).__name__})") from exc
             self._ws = ws
             try:
                 heartbeat = await asyncio.wait_for(self._handshake(ws), timeout=25)
@@ -119,7 +131,7 @@ class SocketIOClient:
                 self._ready = True
                 self.on_connect()
                 while not self._closed.is_set():
-                    frame = await ws.recv_str(timeout=heartbeat)
+                    frame = await self._receive(ws, heartbeat)
                     await self._handle_frame(frame)
             finally:
                 ready, self._ready = self._ready, False
@@ -127,8 +139,18 @@ class SocketIOClient:
                 if ready and not self._closed.is_set():
                     await self.on_disconnect()
 
-    async def _handshake(self, ws: AsyncWebSocket) -> float:
-        frame = await ws.recv_str(timeout=15)
+    @staticmethod
+    async def _receive(ws: WebSocket, seconds: float) -> str:
+        try:
+            async with asyncio.timeout(seconds):
+                return await ws.receive_text()
+        except (TimeoutError, WebSocketClosed):
+            raise
+        except Exception as exc:
+            raise NetworkError("Drrr", f"WebSocket read failed ({type(exc).__name__})") from exc
+
+    async def _handshake(self, ws: WebSocket) -> float:
+        frame = await self._receive(ws, 15)
         if not frame.startswith("0"):
             raise ConnectionError("Expected an Engine.IO open frame")
         info = json.loads(frame[1:])
@@ -144,7 +166,7 @@ class SocketIOClient:
         # Drrr expects the last received timestamp in the namespace connect packet.
         await self._write("40" + json.dumps({"last_time": self.last_time}))
         while True:
-            frame = await ws.recv_str(timeout=10)
+            frame = await self._receive(ws, 10)
             if frame.startswith("40"):
                 break
             if frame.startswith("44"):
@@ -180,10 +202,10 @@ class SocketIOClient:
         try:
             payload = json.loads(frame[index:])
         except ValueError:
-            self.logger.warning("Ignoring malformed Socket.IO event")
+            log("WARNING", "Ignoring malformed Socket.IO event")
             return
         if not isinstance(payload, list) or not payload or not isinstance(payload[0], str):
-            self.logger.warning("Ignoring invalid Socket.IO event")
+            log("WARNING", "Ignoring invalid Socket.IO event")
             return
         name, *args = payload
         data = args[0] if len(args) == 1 else args or None
@@ -197,7 +219,7 @@ class SocketIOClient:
     def _completed(self, task: asyncio.Task[None]) -> None:
         self._pending.discard(task)
         if not task.cancelled() and (exc := task.exception()):
-            self.logger.error("Drrr socket event failed", exc_info=exc)
+            log("ERROR", "Socket event failed", exception=exc)
 
     def close(self) -> None:
         self._closed.set()

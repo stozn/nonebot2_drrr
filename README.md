@@ -14,29 +14,32 @@ await bot.send(event, "收到")  # 从私信进来就回复私信
 
 ### 1. 安装
 
-在本仓库根目录执行。需要 Python 3.10 及以上。已有 NoneBot 应用和驱动时，只需运行 `python -m pip install .`。
+需要 Python 3.11 及以上和 NoneBot 2.6 及以上的 2.x 版本。从本仓库根目录安装适配器和客户端驱动。
 
 ```sh
-python -m pip install "nonebot2[fastapi]>=2.5,<3" .
+python -m pip install ".[client]"
 ```
 
-**依赖说明**　[pyproject.toml](pyproject.toml) 声明了三个直接运行依赖，安装时由 pip 一并解析。
+已有项目若已配置 HTTP 和 WebSocket 客户端驱动，可运行 `python -m pip install .`。适配器核心直接依赖 `nonebot2` 和 `pydantic`。`client` 额外安装官方 `~aiohttp` 驱动所需的 `aiohttp` 库。无需独立的 Socket.IO 服务或父项目。
 
-| 包 | 用途 |
+**从 0.2.x 升级**　原先只配置 `~fastapi` 的应用需要增加客户端驱动。安装 `.[client]` 后，可在应用的 `.env` 中选用下表配置。若在 `nonebot.init(driver=...)` 里写死了驱动，请一并更新，或去掉该参数以读取 `.env`。
+
+| 场景 | 驱动配置 |
 | --- | --- |
-| `nonebot2>=2.5,<3` | 驱动生命周期、事件分发和插件接口 |
-| `pydantic>=2.7,<3` | 配置校验和事件模型 |
-| `curl_cffi>=0.17.1,<1` | Drrr 的 HTTP 会话与 WebSocket 传输 |
+| 仅运行客户端 | `DRIVER=~aiohttp` |
+| 已有 FastAPI 服务 | `DRIVER=~fastapi+~aiohttp` |
+| 已安装 `nonebot2[httpx,websockets]` | `DRIVER=~httpx+~websockets` 或 `DRIVER=~fastapi+~httpx+~websockets` |
 
-应用需配置 NoneBot 驱动。本例使用 `nonebot2[fastapi]`，已有驱动可以沿用。测试额外使用 `websockets` 启动本机模拟服务。构建源码包使用 `setuptools`。适配器直接连接 `drrr.com`，无需父项目、浏览器、Node.js、数据库或独立的 Socket.IO 服务。
+注册时会检查 `HTTPClientMixin` 和 `WebSocketClientMixin`。HTTP 调用通过 NoneBot 的 `Request` 和 `Adapter.request()` 交给 `driver.request()`。登录和进房依赖原始重定向状态与响应头，所以要求支持 `auto_redirects=False` 的 NoneBot 2.6。WebSocket 由 `Adapter.websocket()` 打开。适配器负责账号隔离和 Socket.IO 协议。参见[驱动配置](https://nonebot.dev/docs/advanced/driver)和[适配器指南](https://nonebot.dev/docs/developer/adapter-writing)。
 
-**网络层**　HTTP 和 WebSocket 共用 `curl_cffi` 会话。[NoneBot 编写适配器指南](https://nonebot.dev/docs/developer/adapter-writing) 中的 HTTP API 走 `Request` 和 `driver.request()`。本适配器直接发请求，驱动的 HTTP 中间件不会处理这些请求。
+使用 SOCKS 代理时，HTTPX 与 WebSockets 可能还需要 `python -m pip install "httpx[socks]" "python-socks[asyncio]"`。Windows 上若遇到 `aiodns needs a SelectorEventLoop`，可改用第三种组合。如果 HTTPX 报 `InvalidURL`，请检查 `NO_PROXY` 里的 IPv6 地址格式，或使用默认的 `~aiohttp` 驱动。
 
 ### 2. 配置账号
 
-把下面这一行放入**运行应用的工作目录**下的 `.env`，替换昵称和房间 ID。也可把 JSON 数组直接设为操作系统的 `DRRR_BOTS` 环境变量。
+把下面的配置放入**运行应用的工作目录**下的 `.env`，替换昵称和房间 ID。也可把 JSON 数组直接设为操作系统的 `DRRR_BOTS` 环境变量。
 
 ```dotenv
+DRIVER=~aiohttp
 DRRR_BOTS='[{"name":"MyBot","room_id":"YOUR_ROOM_ID","tripcode":""}]'
 ```
 
@@ -51,7 +54,7 @@ import nonebot
 from nonebot import on_command
 from nonebot.adapters.drrr import Adapter, Bot, MessageEvent
 
-nonebot.init(driver="~fastapi")
+nonebot.init()
 nonebot.get_driver().register_adapter(Adapter)
 
 ping = on_command("nbping")
@@ -123,8 +126,9 @@ flowchart TB
         Actions --> Session
         Actions --> Socket
     end
-    Drrr["drrr.com"] <--> Session
-    Drrr <--> Socket
+    Session <-->|Request / Response| Driver
+    Socket <-->|WebSocket| Driver
+    Driver <--> Drrr["drrr.com"]
     Bot -->|Event| Plugin["NoneBot 插件"]
     Plugin -->|send / API| Bot
 ```
@@ -152,7 +156,7 @@ flowchart TB
 
 ## 连接与恢复
 
-进程运行中并不代表每个账号都在线。用 `nonebot.get_bots()` 查看已连接的账号，或监听驱动的 `on_bot_connect` 和 `on_bot_disconnect`。适配器默认将自己的连接日志转给 NoneBot，已配置专用日志处理器时沿用原设置。
+进程运行中并不代表每个账号都在线。用 `nonebot.get_bots()` 查看已连接的账号，或监听驱动的 `on_bot_connect` 和 `on_bot_disconnect`。适配器通过 NoneBot 的 `logger_wrapper` 输出带 `Drrr` 前缀的连接日志。
 
 | 收到的信号 | 处理方式 |
 | --- | --- |

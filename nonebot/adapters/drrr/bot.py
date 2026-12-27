@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
-from nonebot.log import logger
 from nonebot.message import handle_event
 
 from nonebot.adapters import Bot as BaseBot
@@ -15,6 +14,7 @@ from nonebot.adapters import MessageSegment as BaseSegment
 
 from .client import BotClient
 from .event import DrrrEvent, DrrrMessageEvent
+from .log import log
 from .message import Message, MessageSegment
 from .models import Room, User
 
@@ -40,7 +40,7 @@ class Bot(BaseBot):
     def _event_done(self, task: asyncio.Task[None]) -> None:
         self._events.discard(task)
         if not task.cancelled() and (exc := task.exception()):
-            logger.opt(exception=exc).error("Drrr event delivery failed for {}", self.self_id)
+            log("ERROR", "Event delivery failed for %s", self.self_id, exception=exc)
 
     async def _close_events(self, *, graceful: bool) -> None:
         pending = self._events.copy()

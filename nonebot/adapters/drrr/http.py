@@ -1,6 +1,6 @@
 """HTTP 会话层。
 
-基于 curl_cffi 的 ``AsyncSession``，负责：
+基于 NoneBot Driver 的账号会话，负责以下操作
 
 - 登录：GET 首页提取 token/nonce/timestamp/difficulty，求解 PoW 后 POST 提交
 - 恢复登录：从 cookie 文件加载登录态
@@ -17,18 +17,22 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import logging
 import os
 import re
 import time
 from dataclasses import dataclass
+from email.message import Message as Headers
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urljoin, urlsplit
+from urllib.request import Request as CookieRequest
 
-from curl_cffi.requests import AsyncSession, Response
-from curl_cffi.requests.exceptions import RequestException
+from nonebot.drivers import Cookies, Request, Response
 from nonebot.exception import NetworkError
+
+from nonebot.adapters import Adapter as BaseAdapter
+
+from .log import log
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -97,22 +101,41 @@ class RoomUnavailable(Exception):
     """服务器明确拒绝进入该房间，自动重试应停止。"""
 
 
+def response_text(response: Response) -> str:
+    content = response.content
+    if isinstance(content, bytes):
+        return content.decode("utf-8", errors="replace")
+    return content or ""
+
+
+class _CookieResponse:
+    """Present all Set-Cookie headers to the standard library cookie policy."""
+
+    def __init__(self, response: Response):
+        self.headers = Headers()
+        for value in response.headers.getall("Set-Cookie", []):
+            self.headers.add_header("Set-Cookie", value)
+
+    def info(self) -> Headers:
+        return self.headers
+
+
 class HttpSession:
-    """基于 curl_cffi AsyncSession 的 drrr HTTP 会话。"""
+    """Per-account state. NoneBot owns the network clients."""
 
     def __init__(
         self,
+        adapter: BaseAdapter,
         *,
         username: str,
         qps: float = 0.0,
         ua: str = DEFAULT_UA,
         cookie_dir: str = COOKIE_DIR,
-        logger: logging.Logger | None = None,
     ) -> None:
+        self.adapter = adapter
         self.username = username
         self.qps_interval = max(qps, 0.0)
         self.ua = ua
-        self.logger = logger or logging.getLogger(__name__)
 
         # cookie 持久化
         self.cookie_dir = cookie_dir
@@ -120,8 +143,7 @@ class HttpSession:
             raise ValueError("Invalid Drrr account name")
         self.cookie_file = os.path.join(self.cookie_dir, f"{username}.cookie")
 
-        # 会话（惰性创建，需在事件循环内）
-        self._session: AsyncSession | None = None
+        self.cookies = Cookies()
         self._qps_last = 0.0
         self._qps_lock = asyncio.Lock()
         self._cooldown_until = 0.0
@@ -129,20 +151,8 @@ class HttpSession:
     # ------------------------------------------------------------------
     # 会话管理
     # ------------------------------------------------------------------
-    @property
-    def session(self) -> AsyncSession:
-        if self._session is None:
-            self._session = AsyncSession(
-                headers={"User-Agent": self.ua},
-                impersonate="chrome",
-                timeout=30,
-            )
-        return self._session
-
     async def close(self) -> None:
-        if self._session is not None:
-            await self._session.close()
-            self._session = None
+        self.cookies.clear()
 
     # ------------------------------------------------------------------
     # QPS 限速
@@ -159,13 +169,43 @@ class HttpSession:
     # ------------------------------------------------------------------
     # 基础请求
     # ------------------------------------------------------------------
-    async def _get(self, url: str, **kwargs: Any) -> Response:
+    def prepare(self, method: str, url: str, **options: Any) -> Request:
+        """Build a new request on each attempt, including WebSocket reconnects."""
+        request = Request(method, url, **options)
+        request.headers.setdefault("User-Agent", self.ua)
+        # Some drivers only forward headers during WebSocket upgrades. Let
+        # CookieJar select valid cookies for this URL, including the path.
+        request.headers.update(self.cookies.as_header(request))
+        return request
+
+    async def _send(self, method: str, url: str, **options: Any) -> Response:
         await self._throttle()
-        return await self.session.get(url, **kwargs)
+        options.setdefault("timeout", 30)
+        # Login and room operations inspect the original Location and status.
+        request = self.prepare(method, url, auto_redirects=False, **options)
+        try:
+            response = await self.adapter.request(request)
+        except NetworkError:
+            raise
+        except Exception as exc:
+            # Driver libraries use different exceptions. Never retry an
+            # ambiguous write or copy full request URLs into the error.
+            raise NetworkError("Drrr", f"HTTP {method} failed ({type(exc).__name__})") from exc
+        if response.request is None:
+            response.request = request
+        if "Set-Cookie" in response.headers:
+            # CookieJar uses response.info() only. Typeshed expects a concrete HTTPResponse.
+            self.cookies.jar.extract_cookies(
+                _CookieResponse(response),  # type: ignore[arg-type]
+                CookieRequest(str(request.url)),
+            )
+        return response
+
+    async def _get(self, url: str, **kwargs: Any) -> Response:
+        return await self._send("GET", url, **kwargs)
 
     async def _post(self, url: str, **kwargs: Any) -> Response:
-        await self._throttle()
-        return await self.session.post(url, **kwargs)
+        return await self._send("POST", url, **kwargs)
 
     @staticmethod
     def _drrr_url(path: str) -> str:
@@ -189,7 +229,7 @@ class HttpSession:
         data: dict[str, Any] | None = None,
         json_body: Any = None,
         headers: dict[str, str] | None = None,
-        timeout: float | None = None,
+        timeout: float | None = None,  # noqa: ASYNC109 - forwarded to the driver's Request
     ) -> Response:
         """Make an authenticated Drrr GET/POST request with global throttling.
 
@@ -201,7 +241,7 @@ class HttpSession:
         if verb not in {"GET", "POST"}:
             raise ValueError("Drrr adapter supports GET and POST requests")
         url = self._drrr_url(path)
-        kwargs: dict[str, Any] = {"allow_redirects": False}
+        kwargs: dict[str, Any] = {}
         if headers and any(
             k.strip().lower() in {"host", "cookie", "authorization"} for k in headers
         ):
@@ -239,13 +279,13 @@ class HttpSession:
         """GET 首页，提取登录表单的 token 与 PoW 挑战字段。"""
         try:
             resp = await self._get(f"{ENDPOINT}/")
-        except RequestException as e:
-            self.logger.error("获取登录页失败: %s", e)
+        except NetworkError as e:
+            log("ERROR", "获取登录页失败: %s", e)
             return None
         if resp.status_code != 200:
-            self.logger.error("获取登录页失败，status=%s", resp.status_code)
+            log("ERROR", "获取登录页失败，status=%s", resp.status_code)
             return None
-        html = resp.text
+        html = response_text(resp)
         fields: dict[str, str] = {}
         for key in ("token", "nonce", "timestamp", "difficulty"):
             value = self._extract_field(html, key)
@@ -269,12 +309,12 @@ class HttpSession:
             "difficulty": str(page["difficulty"]),
             "challenged": json.dumps(solved),
         }
-        resp = await self._post(f"{ENDPOINT}/", data=data, allow_redirects=False)
+        resp = await self._post(f"{ENDPOINT}/", data=data)
         return LoginResult(
             ok=resp.status_code in (200, 302, 303),
             status=resp.status_code,
             location=resp.headers.get("Location", ""),
-            body=resp.text[:300],
+            body=response_text(resp)[:300],
         )
 
     async def login(self, tc: str = "") -> bool:
@@ -289,21 +329,21 @@ class HttpSession:
         if await asyncio.to_thread(os.path.isfile, self.cookie_file):
             if await self.resume():
                 return True
-            self.session.cookies.clear()
+            self.cookies.clear()
 
-        self.logger.info("新建登录中")
+        log("INFO", "新建登录中")
         for _ in range(MAX_RETRIES):
             page = await self.get_login_page()
             if not page or not page.get("token"):
-                self.logger.error("获取登录 token 失败")
+                log("ERROR", "获取登录 token 失败")
                 return False
             result = await self.post_login(page, tc)
-            self.logger.debug("登录响应: status=%s location=%s", result.status, result.location)
+            log("DEBUG", "登录响应 HTTP %s", result.status)
             if result.ok and result.location.startswith("/"):
                 self.save_cookies()
-                self.logger.info("登录成功")
+                log("INFO", "登录成功")
                 return True
-            self.logger.error("登录失败: HTTP %s", result.status)
+            log("ERROR", "登录失败: HTTP %s", result.status)
             await asyncio.sleep(2)
         return False
 
@@ -311,13 +351,13 @@ class HttpSession:
         """使用保存的 cookie 恢复登录。"""
         if not self.load_cookies():
             return False
-        resp = await self._get(f"{ENDPOINT}/lounge?api=json", allow_redirects=False)
+        resp = await self._get(f"{ENDPOINT}/lounge?api=json")
         if resp.status_code in (401, 302, 303):
             return False
         if resp.status_code != 200:
             raise NetworkError("Drrr", f"Session lookup failed (HTTP {resp.status_code})")
         try:
-            data = resp.json()
+            data = json.loads(resp.content or "")
         except ValueError:
             raise NetworkError("Drrr", "Invalid lounge response") from None
         return isinstance(data, dict) and bool(data.get("profile") or "rooms" in data)
@@ -329,7 +369,7 @@ class HttpSession:
         """把当前会话 cookie 保存到文件（JSON 序列化）。"""
         try:
             data = {
-                "cookies": list(self.session.cookies.items()),
+                "cookies": [(c.name, c.value) for c in self.cookies.jar if not c.is_expired()],
                 "saved_at": int(time.time()),
             }
             os.makedirs(self.cookie_dir, mode=0o700, exist_ok=True)
@@ -341,7 +381,7 @@ class HttpSession:
             ) as fh:
                 json.dump(data, fh, ensure_ascii=False, indent=2)
         except Exception as e:
-            self.logger.error("保存 cookie 失败: %s", e)
+            log("ERROR", "保存 cookie 失败: %s", e)
 
     def load_cookies(self) -> bool:
         """从文件加载 cookie 到会话。"""
@@ -349,12 +389,12 @@ class HttpSession:
             with open(self.cookie_file, encoding="utf-8") as fh:
                 data = json.load(fh)
             for name, value in data.get("cookies", []):
-                self.session.cookies.set(name, value)
+                self.cookies.set(name, value, domain="drrr.com")
             return True
         except FileNotFoundError:
             return False
         except Exception as e:
-            self.logger.warning("加载 cookie 失败: %s", e)
+            log("WARNING", "加载 cookie 失败: %s", e)
             return False
 
     # ------------------------------------------------------------------
@@ -373,7 +413,7 @@ class HttpSession:
         if resp.status_code != 200:
             raise NetworkError("Drrr", f"Room snapshot failed (HTTP {resp.status_code})")
         try:
-            data = resp.json()
+            data = json.loads(resp.content or "")
         except ValueError:
             raise NetworkError("Drrr", "Invalid room snapshot") from None
         if not isinstance(data, dict):
@@ -400,7 +440,7 @@ class HttpSession:
             try:
                 # 1. 获取房间页，提取 challenge
                 resp = await self._get(f"{ENDPOINT}/room/?id={room_id}")
-                html = resp.text
+                html = response_text(resp)
                 nonce = self._extract_field(html, "nonce")
                 timestamp = self._extract_field(html, "timestamp")
                 difficulty = self._extract_field(html, "difficulty")
@@ -412,7 +452,6 @@ class HttpSession:
                     # 2. 带 challenged 提交进房间
                     resp = await self._get(
                         f"{ENDPOINT}/room/?id={room_id}&challenged={challenged}",
-                        allow_redirects=False,
                     )
                     location = resp.headers.get("Location", "")
                     if resp.status_code in (200, 302) and location == "/room/":
@@ -422,18 +461,16 @@ class HttpSession:
                                 await asyncio.sleep(delay)
                             try:
                                 updated = await self.update_room_state(room)
-                            except (RequestException, NetworkError) as exc:
-                                self.logger.warning("进房后读取状态失败: %s", type(exc).__name__)
+                            except NetworkError as exc:
+                                log("WARNING", "进房后读取状态失败: %s", type(exc).__name__)
                                 continue
                             if updated and room.room_id == room_id:
-                                self.logger.info("成功加入房间【%s】", room.name)
+                                log("INFO", "成功加入房间【%s】", room.name)
                                 return True
-                        self.logger.warning("进入房间成功但无法确认房间信息")
+                        log("WARNING", "进入房间成功但无法确认房间信息")
                         return False
                     else:
-                        self.logger.warning(
-                            "进入房间未成功: status=%s location=%s", resp.status_code, location
-                        )
+                        log("WARNING", "进房请求未成功，HTTP %s", resp.status_code)
                 else:
                     if resp.status_code in (404, 410) or re.search(
                         r"<p>\s*Room not found\.?\s*</p>", html
@@ -445,9 +482,9 @@ class HttpSession:
                         raise RoomUnavailable("服务器拒绝进房")
                     # Cloudflare 等中间层可能瞬时拦截房间页（返回验证页），
                     # 提取不到挑战表单时不应放弃，稍后重试
-                    self.logger.warning("房间页未返回挑战表单（可能被 Cloudflare 拦截），重试中...")
-            except RequestException as e:
-                self.logger.error("进入房间时发生错误: %s", e)
+                    log("WARNING", "房间页未返回挑战表单（可能被 Cloudflare 拦截），重试中...")
+            except NetworkError as e:
+                log("ERROR", "进入房间时发生错误: %s", e)
             await asyncio.sleep(1)
         return False
 
@@ -473,13 +510,11 @@ class HttpSession:
         attempts = min(MAX_RETRIES, 3) if chat else 1
         for attempt in range(attempts):
             try:
-                resp = await self._post(
-                    f"{ENDPOINT}/room/?ajax=1&api=json", data=payload, allow_redirects=False
-                )
+                resp = await self._post(f"{ENDPOINT}/room/?ajax=1&api=json", data=payload)
                 if resp.status_code == 429:
                     delay = retry_after(resp.headers.get("Retry-After"), attempt)
                     self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
-                    self.logger.warning("服务端限流，暂停请求 %.1f 秒", delay)
+                    log("WARNING", "服务端限流，暂停请求 %.1f 秒", delay)
                     # 只重试明确被拒的聊天消息。管理操作不可在长时间后自动重放。
                     if attempt + 1 < attempts and delay <= 60:
                         continue
@@ -487,10 +522,10 @@ class HttpSession:
                 if resp.status_code != 200:
                     return False
                 try:
-                    result = resp.json()
+                    result = json.loads(resp.content or "")
                 except ValueError:
                     # Older endpoints acknowledge with an empty response or a plain OK.
-                    return resp.text.strip().lower() in {"", "ok", "success"}
+                    return response_text(resp).strip().lower() in {"", "ok", "success"}
                 if isinstance(result, dict):
                     return not (
                         result.get("error")
@@ -500,7 +535,7 @@ class HttpSession:
                         or result.get("redirect")
                     )
                 return result is not False and result in (None, True, "", "ok", "success")
-            except RequestException as exc:
+            except NetworkError as exc:
                 # The server may have applied the action before the connection failed.
                 raise NetworkError("Drrr", "Room POST failed") from exc
         return False

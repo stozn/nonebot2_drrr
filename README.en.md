@@ -14,29 +14,32 @@ The adapter handles login, room membership, event conversion and API calls. Your
 
 ### 1. Install
 
-Run this in the repository root with Python 3.10 or later. If you already have a NoneBot application with a driver, `python -m pip install .` is sufficient.
+Use Python 3.11 or later with NoneBot 2.6 or later in the 2.x series. Install the adapter and client drivers from the repository root.
 
 ```sh
-python -m pip install "nonebot2[fastapi]>=2.5,<3" .
+python -m pip install ".[client]"
 ```
 
-**Dependencies.** Pip resolves the three direct runtime dependencies declared in [pyproject.toml](pyproject.toml).
+If your app already has both HTTP and WebSocket client drivers, run `python -m pip install .`. The core dependencies are `nonebot2` and `pydantic`. The `client` extra installs `aiohttp` for the official `~aiohttp` driver. No separate Socket.IO service or parent project is required.
 
-| Package | Purpose |
+**Upgrading from 0.2.x** requires client drivers for apps that previously used only `~fastapi`. After installing `.[client]`, choose one configuration for your app's `.env`. Update any explicit `nonebot.init(driver=...)` argument as well, or omit that argument to use `.env`.
+
+| Use case | Driver setting |
 | --- | --- |
-| `nonebot2>=2.5,<3` | Driver lifecycle, event dispatch and plugin interfaces |
-| `pydantic>=2.7,<3` | Configuration validation and event models |
-| `curl_cffi>=0.17.1,<1` | Drrr HTTP sessions and WebSocket transport |
+| Client only | `DRIVER=~aiohttp` |
+| Existing FastAPI service | `DRIVER=~fastapi+~aiohttp` |
+| `nonebot2[httpx,websockets]` already installed | `DRIVER=~httpx+~websockets` or `DRIVER=~fastapi+~httpx+~websockets` |
 
-The application needs a NoneBot driver. This example uses `nonebot2[fastapi]`. You can keep an existing driver. Tests use `websockets` for a local server. Source builds use `setuptools`. The adapter connects directly to `drrr.com` and requires no parent project, browser, Node.js, database or separate Socket.IO service.
+Registration checks for `HTTPClientMixin` and `WebSocketClientMixin`. The adapter passes a NoneBot `Request` through `Adapter.request()` to `driver.request()`. Login and room entry need the original redirect status and headers, which requires NoneBot 2.6's `auto_redirects=False`. The driver opens sockets via `Adapter.websocket()`. The adapter manages account isolation and Socket.IO framing. See the [driver guide](https://nonebot.dev/docs/advanced/driver) and [adapter guide](https://nonebot.dev/docs/developer/adapter-writing).
 
-**Transport.** HTTP and WebSocket traffic share a `curl_cffi` session. The [NoneBot adapter guide](https://nonebot.dev/docs/developer/adapter-writing) routes HTTP APIs through `Request` and `driver.request()`. This adapter makes requests directly, so driver HTTP middleware does not see them.
+SOCKS proxies may also require `python -m pip install "httpx[socks]" "python-socks[asyncio]"`. On Windows, if you see `aiodns needs a SelectorEventLoop`, try the third option. If HTTPX reports `InvalidURL`, check the IPv6 address format in `NO_PROXY` or use the default `~aiohttp` driver.
 
 ### 2. Configure an account
 
-Add the following line to `.env` in **the working directory of your application**. Replace the nickname and room ID. Alternatively, set the `DRRR_BOTS` environment variable to the JSON array.
+Add these settings to `.env` in **the working directory of your application**. Replace the nickname and room ID. Alternatively, set the `DRRR_BOTS` environment variable to the JSON array.
 
 ```dotenv
+DRIVER=~aiohttp
 DRRR_BOTS='[{"name":"MyBot","room_id":"YOUR_ROOM_ID","tripcode":""}]'
 ```
 
@@ -51,7 +54,7 @@ import nonebot
 from nonebot import on_command
 from nonebot.adapters.drrr import Adapter, Bot, MessageEvent
 
-nonebot.init(driver="~fastapi")
+nonebot.init()
 nonebot.get_driver().register_adapter(Adapter)
 
 ping = on_command("nbping")
@@ -123,8 +126,9 @@ flowchart TB
         Actions --> Session
         Actions --> Socket
     end
-    Drrr["drrr.com"] <--> Session
-    Drrr <--> Socket
+    Session <-->|Request / Response| Driver
+    Socket <-->|WebSocket| Driver
+    Driver <--> Drrr["drrr.com"]
     Bot -->|Event| Plugin["NoneBot plugins"]
     Plugin -->|send / API| Bot
 ```
@@ -152,7 +156,7 @@ flowchart TB
 
 ## Connection and recovery
 
-The process can keep running when an account is offline. Inspect `nonebot.get_bots()` or use the driver's `on_bot_connect` and `on_bot_disconnect` hooks. The adapter forwards connection logs to NoneBot by default and respects an existing handler on its package logger.
+The process can keep running when an account is offline. Inspect `nonebot.get_bots()` or use the driver's `on_bot_connect` and `on_bot_disconnect` hooks. Connection logs appear with the `Drrr` prefix via NoneBot’s `logger_wrapper`.
 
 | Signal | Behavior |
 | --- | --- |

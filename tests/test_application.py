@@ -37,7 +37,7 @@ class ApplicationTest(unittest.IsolatedAsyncioTestCase):
             },
         ]
         with patch.dict(os.environ, {"DRRR_BOTS": json.dumps(accounts)}):
-            nonebot.init(driver="~fastapi", _env_file=None, log_level="ERROR")
+            nonebot.init(driver="~fastapi+~httpx+~websockets", _env_file=None, log_level="ERROR")
             driver = nonebot.get_driver()
             driver.register_adapter(Adapter)
         adapter = nonebot.get_adapter(Adapter)
@@ -96,7 +96,7 @@ class ApplicationTest(unittest.IsolatedAsyncioTestCase):
                 raw_done.set()
 
         async def login(session, tc):
-            session.session.headers["X-Test-Account"] = session.username
+            session.cookies.set("fixture", session.username)
             return True
 
         async def read(session, url, **kwargs):
@@ -124,14 +124,14 @@ class ApplicationTest(unittest.IsolatedAsyncioTestCase):
 
         def received(request, headers, body):
             self.assertEqual(request, "POST /room/?ajax=1&api=json HTTP/1.1")
-            writes.append((headers["x-test-account"], body))
+            writes.append((headers["cookie"].removeprefix("fixture="), body))
             if len(writes) == 9:
                 replies_done.set()
             if len(writes) == 10:
                 replied.set()
 
         async def serve_socket(ws):
-            name = ws.request.headers["X-Test-Account"]
+            name = ws.request.headers["Cookie"].removeprefix("fixture=")
             await ws.send('0{"sid":"demo","pingInterval":25000,"pingTimeout":20000}')
             self.assertTrue((await ws.recv()).startswith("40"))
             await ws.send('40{"sid":"ns"}')
@@ -150,7 +150,7 @@ class ApplicationTest(unittest.IsolatedAsyncioTestCase):
 
         async def write(session, url, **kwargs):
             # Redirect only the room POST to the local server. Keep the real
-            # curl session, form encoding, HTTP status and response handling.
+            # driver, form encoding, HTTP status and response handling.
             self.assertEqual(url, "https://drrr.com/room/?ajax=1&api=json")
             return await submit(session, form_url, **kwargs)
 
@@ -161,7 +161,7 @@ class ApplicationTest(unittest.IsolatedAsyncioTestCase):
             socket_url = f"ws://127.0.0.1:{sockets.sockets[0].getsockname()[1]}/conn/"
             form_url = f"http://127.0.0.1:{http.sockets[0].getsockname()[1]}/room/?ajax=1&api=json"
             with (
-                patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}),
+                patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}),
                 patch.object(HttpSession, "login", login),
                 patch.object(HttpSession, "_get", read),
                 patch.object(HttpSession, "join_room", rejoin),

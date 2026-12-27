@@ -4,9 +4,10 @@ import asyncio
 import json
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from nonebot.drivers import HTTPClientMixin, Request, Response, WebSocketClientMixin
+from nonebot.drivers.aiohttp import Driver as AiohttpDriver
 from nonebot.exception import ActionFailed, ApiNotAvailable, NetworkError
 from nonebot.log import logger
 from pydantic import ValidationError
@@ -34,20 +35,16 @@ from nonebot.adapters.drrr.socket import NamespaceRejected, SocketIOClient
 
 
 def response(data, status=200):
-    return SimpleNamespace(
-        status_code=status,
-        headers={},
-        url="https://drrr.com/room/",
-        json=lambda: data,
-        text=json.dumps(data),
+    return Response(
+        status, content=json.dumps(data).encode(), request=Request("GET", "https://drrr.com/room/")
     )
 
 
 class AdapterApiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         settings = AdapterConfig(drrr_bots=[BotConfig(name="Tester", room_id="demo", throttle=0)])
-        self.adapter = Adapter(Mock(), settings=settings)
-        self.client = BotClient(settings.accounts()[0])
+        self.adapter = Adapter(Mock(spec=AiohttpDriver), settings=settings)
+        self.client = BotClient(settings.accounts()[0], self.adapter)
         self.bot = Bot(self.adapter, self.client)
         self.client.room.update_from_json(
             {
@@ -319,8 +316,6 @@ class AdapterApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue((await self.bot.get_lounge_legacy())["ok"])
         self.assertTrue((await self.bot.get_talks_legacy("/json.php"))["ok"])
-        for call in self.client.http._get.await_args_list:
-            self.assertFalse(call.kwargs["allow_redirects"])
         await self.bot.share_apple_music("1", "songs", "us", add_to_playlist="later")
         self.assertEqual(
             self.forms()[-1],
@@ -433,9 +428,7 @@ class AdapterApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.forms(), [{"message": "reply", "to": "u"}])
 
     async def test_no_replay_on_ambiguous_send_failure(self):
-        from curl_cffi.requests.exceptions import RequestException
-
-        self.client.http._post.side_effect = RequestException("connection lost")
+        self.client.http._post.side_effect = NetworkError("Drrr", "connection lost")
         with self.assertRaises(NetworkError):
             await self.bot.send_message("one")
         self.assertEqual(len(self.forms()), 1)
@@ -480,7 +473,7 @@ class AdapterApiTests(unittest.IsolatedAsyncioTestCase):
 class AccountLoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_unexpected_socket_return_retries_but_namespace_refusal_stops(self):
         account = BotConfig(name="Tester", room_id="demo")
-        adapter = Adapter(Mock(), settings=AdapterConfig(drrr_bots=[account]))
+        adapter = Adapter(Mock(spec=AiohttpDriver), settings=AdapterConfig(drrr_bots=[account]))
         room = response({"roomId": "demo", "users": [{"id": "b", "name": "Tester"}]})
         with (
             patch.object(HttpSession, "login", return_value=True),
@@ -497,6 +490,16 @@ class AccountLoopTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_missing_driver_capabilities_fail_at_registration(self):
+        for spec, missing in (
+            (HTTPClientMixin, "WebSocketClientMixin"),
+            (WebSocketClientMixin, "HTTPClientMixin"),
+            (object, "HTTPClientMixin, WebSocketClientMixin"),
+        ):
+            with self.subTest(spec=spec):
+                with self.assertRaisesRegex(RuntimeError, missing):
+                    Adapter(Mock(spec=spec), settings=AdapterConfig())
+
     def test_room_link_and_hidden_tripcode(self):
         config = BotConfig(
             name="Bot", room_id="https://drrr.com/room/?id=abc123", tripcode="fixture"

@@ -4,18 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nonebot-adapter-drrr"
-version = "0.2.1"
+version = "0.3.0"
 description = "Drrr.com room events and actions for NoneBot2"
 readme = "README.md"
-requires-python = ">=3.10,<4"
+requires-python = ">=3.11,<4"
 dependencies = [
-  "nonebot2>=2.5,<3",
+  "nonebot2>=2.6,<3",
   "pydantic>=2.7,<3",
-  "curl_cffi>=0.17.1,<1",
 ]
 
 [project.optional-dependencies]
-test = ["nonebot2[fastapi]>=2.5,<3", "websockets>=14,<19"]
+client = ["aiohttp>=3.11,<4"]
+test = ["nonebot2[fastapi,httpx,websockets]>=2.6,<3", "aiohttp>=3.11,<4", "websockets>=15,<19"]
 
 [tool.setuptools.packages.find]
 include = ["nonebot.adapters.drrr", "nonebot.adapters.drrr.*"]
@@ -29,6 +29,12 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["F", "E9", "I", "B", "ASYNC", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# Public bot methods accept timeout= as a protocol option.
+"nonebot/adapters/drrr/bot.py" = ["ASYNC109"]
+# StrEnum would change the string representation exposed to plugins.
+"nonebot/adapters/drrr/models/enums.py" = ["UP042"]
 
 [tool.mypy]
 explicit_package_bases = true

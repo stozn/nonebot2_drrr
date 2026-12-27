@@ -15,7 +15,7 @@ from nonebot.adapters.drrr.socket import SocketIOClient
 
 class RoomTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.client = BotClient(BotConfig(name="Tester", room_id="demo", throttle=0))
+        self.client = BotClient(BotConfig(name="Tester", room_id="demo", throttle=0), Mock())
         self.room = self.client.room
         self.room.update_from_json(
             {

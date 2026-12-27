@@ -7,9 +7,12 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from curl_cffi.requests import AsyncSession
+from nonebot.config import Config, Env
+from nonebot.drivers.aiohttp import Driver as AiohttpDriver
 from websockets.asyncio.server import serve
 
+from nonebot.adapters.drrr import Adapter, AdapterConfig
+from nonebot.adapters.drrr.http import HttpSession
 from nonebot.adapters.drrr.socket import SocketIOClient
 
 OPEN = '0{"sid":"s1","pingInterval":25000,"pingTimeout":20000}'
@@ -51,25 +54,28 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         async def event(name, data):
             self.socket.update_last_time(102)
             self.socket.update_last_time(90)
+            self.socket.session.cookies.set("demo", "refreshed")
 
         self.socket.on_event = AsyncMock(side_effect=event)
         self.socket.update_last_time(101)
         with patch.dict(os.environ, {"no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"}):
             async with serve(server, "127.0.0.1", 0) as local:
                 port = local.sockets[0].getsockname()[1]
-                async with AsyncSession(
-                    cookies={"demo": "fixture"}, impersonate="chrome"
-                ) as session:
-                    self.socket.session = session
-                    self.socket.url = f"ws://127.0.0.1:{port}/conn/"
-                    runner = asyncio.create_task(self.socket.run_forever())
-                    try:
-                        await asyncio.wait_for(complete.wait(), timeout=8)
-                    finally:
-                        self.socket.close()
-                        await asyncio.wait_for(runner, timeout=5)
+                driver = AiohttpDriver(Env(_env_file=None), Config(_env_file=None))
+                http = HttpSession(Adapter(driver, settings=AdapterConfig()), username="Tester")
+                http.cookies.set("demo", "fixture")
+                self.socket.session = http
+                self.socket.url = f"ws://127.0.0.1:{port}/conn/"
+                runner = asyncio.create_task(self.socket.run_forever())
+                try:
+                    await asyncio.wait_for(complete.wait(), timeout=8)
+                finally:
+                    self.socket.close()
+                    await asyncio.wait_for(runner, timeout=5)
+                    await http.close()
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[0].headers["Cookie"], "demo=fixture")
+        self.assertEqual(requests[1].headers["Cookie"], "demo=refreshed")
         endpoint = urlsplit(requests[0].path)
         self.assertEqual(endpoint.path, "/conn/")
         self.assertEqual(
@@ -95,7 +101,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_namespace_rejection_does_not_register_a_bot(self):
         ws = AsyncMock()
-        ws.recv_str.side_effect = [OPEN, '44{"message":"refused"}']
+        ws.receive_text.side_effect = [OPEN, '44{"message":"refused"}']
         self.socket._write = AsyncMock()
         with self.assertRaises(ConnectionRefusedError):
             await self.socket._handshake(ws)
@@ -103,7 +109,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bad_heartbeat_is_rejected(self):
         ws = AsyncMock()
-        ws.recv_str.return_value = '0{"sid":"demo","pingInterval":-1}'
+        ws.receive_text.return_value = '0{"sid":"demo","pingInterval":-1}'
         with self.assertRaises(ConnectionError):
             await self.socket._handshake(ws)
 
